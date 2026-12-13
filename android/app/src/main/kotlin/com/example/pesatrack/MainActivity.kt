@@ -2,92 +2,165 @@ package com.example.pesatrack
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.database.Cursor
-import android.net.Uri
 import android.os.Build
 import android.provider.Telephony
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
-import java.util.regex.Pattern
 
 class MainActivity : FlutterActivity() {
-    private val channelName = "pesa_track/sms"
+    companion object { var changed: (() -> Unit)? = null }
     private var pending: MethodChannel.Result? = null
-    private val requestCode = 7042
-
+    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private fun granted(permission: String) = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName).setMethodCallHandler { call, result ->
-            if (call.method != "readSms") { result.notImplemented(); return@setMethodCallHandler }
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
-                pending = result
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.READ_SMS), requestCode)
-            } else readMessages(result)
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "pesa_track/sms")
+        changed = { channel.invokeMethod("changed", null) }
+        channel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "status" -> result.success(granted(Manifest.permission.READ_SMS))
+                "alerts" -> result.success(ReceiptStore.notificationsEnabled(this) && granted(Manifest.permission.RECEIVE_SMS) && androidx.core.app.NotificationManagerCompat.from(this).areNotificationsEnabled() && (Build.VERSION.SDK_INT < 33 || granted(Manifest.permission.POST_NOTIFICATIONS)))
+                "theme" -> result.success(ReceiptStore.theme(this))
+                "dailyLimit" -> result.success(ReceiptStore.dailyLimit(this))
+                "setDailyLimit" -> {
+                    val limit = call.argument<Number>("limit")?.toLong()
+                    if (limit == null || limit < 0L) {
+                        result.error("invalid_limit", "Enter a non-negative daily limit.", null)
+                    } else {
+                        ReceiptStore.setDailyLimit(this, limit)
+                        result.success(true)
+                    }
+                }
+                "agreementAccepted" -> result.success(ReceiptStore.agreementAccepted(this))
+                "acceptAgreement" -> {
+                    ReceiptStore.acceptAgreement(this)
+                    result.success(true)
+                }
+                "syncRange" -> {
+                    ReceiptStore.trimToSavedRange(this)
+                    ReceiptStore.syncRange(this)?.let { (start, end) ->
+                        result.success(mapOf("start" to start, "end" to end))
+                    } ?: result.success(null)
+                }
+                "setSyncRange" -> {
+                    val start = call.argument<Number>("start")?.toLong()
+                    val end = call.argument<Number>("end")?.toLong()
+                    val autoUpdate = call.argument<Boolean>("autoUpdate") ?: false
+                    if (start == null || end == null || !ReceiptStore.setSyncRange(this, start, end, autoUpdate)) {
+                        result.error("invalid_range", "Choose a valid receipt date range.", null)
+                    } else result.success(true)
+                }
+                "setTheme" -> {
+                    val theme = call.argument<String>("theme")
+                    if (theme == "light" || theme == "dark") {
+                        ReceiptStore.setTheme(this, theme)
+                        result.success(true)
+                    } else result.error("invalid_theme", "Choose light or dark.", null)
+                }
+                "setNotifications" -> {
+                    val enabled = call.argument<Boolean>("enabled") == true
+                    if (!enabled) {
+                        ReceiptStore.setNotificationsEnabled(this, false)
+                        result.success(false)
+                    } else {
+                        val missing = mutableListOf<String>()
+                        if (!granted(Manifest.permission.RECEIVE_SMS)) missing.add(Manifest.permission.RECEIVE_SMS)
+                        if (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)) missing.add(Manifest.permission.POST_NOTIFICATIONS)
+                        if (missing.isEmpty()) {
+                            ReceiptStore.setNotificationsEnabled(this, true)
+                            result.success(true)
+                        } else if (pending != null) result.error("busy", "Permission request in progress.", null)
+                        else { pending = result; requestPermissions(missing.toTypedArray(), 7043) }
+                    }
+                }
+                "savedReceipts" -> result.success(ReceiptStore.all(this))
+                "connect" -> {
+                    val permissions = mutableListOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS)
+                    if (Build.VERSION.SDK_INT >= 33) permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+                    val missing = permissions.filterNot(::granted)
+                    if (missing.isEmpty()) { ReceiptStore.setNotificationsEnabled(this, true); result.success(true) }
+                    else if (pending != null) result.error("busy","Permission request in progress",null)
+                    else { pending = result; requestPermissions(missing.toTypedArray(), 7042) }
+                }
+                "readSms" -> {
+                    val range = ReceiptStore.syncRange(this)
+                    if (range == null) {
+                        result.error("range_required", "Select a receipt date range first.", null)
+                    } else worker.execute {
+                        try {
+                            ReceiptStore.trimToSavedRange(this)
+                            val pageSize = 500
+                            var beforeId: Long? = null
+                            while (true) {
+                                val selection = if (beforeId == null) "body LIKE ?" else "body LIKE ? AND _id < ?"
+                                val selectionArgs = if (beforeId == null) arrayOf("%Confirmed.%")
+                                else arrayOf("%Confirmed.%", beforeId.toString())
+                                var count = 0
+                                var lastId: Long? = beforeId
+                                contentResolver.query(
+                                    Telephony.Sms.Inbox.CONTENT_URI,
+                                    arrayOf("_id", "body", "date"),
+                                    selection,
+                                    selectionArgs,
+                                    "_id DESC LIMIT $pageSize",
+                                )?.use { cursor ->
+                                    while (cursor.moveToNext() && count < pageSize) {
+                                        lastId = cursor.getLong(0)
+                                        count++
+                                        val receipt = Receipts.parse(
+                                            cursor.getString(1).orEmpty(), cursor.getLong(2),
+                                        ) ?: continue
+                                        val transactionDate = receipt["date"] as Long
+                                        if (transactionDate in range.first..range.second) {
+                                            ReceiptStore.save(this, receipt)
+                                        }
+                                    }
+                                }
+                                if (count < pageSize || lastId == beforeId) break
+                                beforeId = lastId
+                            }
+                            runOnUiThread { result.success(ReceiptStore.all(this)) }
+                        } catch (e: Exception) {
+                            runOnUiThread {
+                                result.error("read", "Unable to read M-Pesa messages", null)
+                            }
+                        }
+                    }
+                }
+                else -> result.notImplemented()
+            }
         }
     }
-
+    private var observing = false
+    private val inboxObserver = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) { changed?.invoke() }
+    }
+    override fun onResume() {
+        super.onResume()
+        if (!observing && granted(Manifest.permission.READ_SMS)) {
+            contentResolver.registerContentObserver(Telephony.Sms.CONTENT_URI, true, inboxObserver)
+            observing = true
+        }
+    }
+    override fun onPause() {
+        if (observing) { contentResolver.unregisterContentObserver(inboxObserver); observing = false }
+        super.onPause()
+    }
+    override fun onDestroy() { changed = null; worker.shutdown(); super.onDestroy() }
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == this.requestCode) {
-            val result = pending ?: return
+        if (requestCode == 7042) {
+            val success = granted(Manifest.permission.READ_SMS)
+            if (success) ReceiptStore.setNotificationsEnabled(this, true)
+            pending?.success(success)
             pending = null
-            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) readMessages(result)
-            else result.error("SMS_PERMISSION_DENIED", "SMS access was not granted.", null)
         }
-    }
-
-    private fun readMessages(result: MethodChannel.Result) {
-        try {
-            val rows = mutableListOf<Map<String, Any>>()
-            val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) Telephony.Sms.CONTENT_URI else Uri.parse("content://sms")
-            val cursor: Cursor? = contentResolver.query(uri, arrayOf("address", "body", "date", "type"), null, null, "date DESC")
-            cursor?.use {
-                val addressCol = it.getColumnIndex("address")
-                val bodyCol = it.getColumnIndex("body")
-                val dateCol = it.getColumnIndex("date")
-                val typeCol = it.getColumnIndex("type")
-                while (it.moveToNext() && rows.size < 300) {
-                    val sender = it.getString(addressCol) ?: ""
-                    val body = it.getString(bodyCol) ?: ""
-                    if (!isFinancialSender(sender, body)) continue
-                    val amount = extractAmount(body) ?: continue
-                    // M-Pesa transaction alerts themselves arrive in the inbox, even for payments.
-                    // Determine cash flow from the alert wording instead of the SMS folder.
-                    val outgoing = listOf("sent to", "paid to", "paid for", "buy goods", "withdraw", "debited").any { phrase -> body.contains(phrase, true) }
-                    val received = !outgoing
-                    rows.add(mapOf("title" to merchantTitle(body, sender), "body" to body.take(160), "date" to it.getLong(dateCol).toString(), "amount" to amount, "incoming" to received))
-                }
-            }
-            result.success(rows)
-        } catch (e: Exception) { result.error("SMS_READ_FAILED", e.message, null) }
-    }
-
-    private fun isFinancialSender(sender: String, body: String): Boolean {
-        val fromName = sender.contains("mpesa", true) || sender.contains("m-pesa", true) || sender.contains("safaricom", true)
-        val transactionText = body.contains("confirmed", true) && (body.contains("Ksh", true) || body.contains("KES", true) || body.contains("received", true) || body.contains("paid", true) || body.contains("sent", true))
-        return fromName || transactionText
-    }
-
-    private fun extractAmount(body: String): Int? {
-        val match = Pattern.compile("(?i)(?:Ksh|KES)\\.?\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)").matcher(body)
-        if (!match.find()) return null
-        return match.group(1)?.replace(",", "")?.substringBefore(".")?.toIntOrNull()
-    }
-
-    private fun merchantTitle(body: String, sender: String): String {
-        val patterns = listOf(
-            Pattern.compile("(?i)sent to ([^,.;]+)"),
-            Pattern.compile("(?i)paid to ([^,.;]+)"),
-            Pattern.compile("(?i)bought .*? from ([^,.;]+)"),
-            Pattern.compile("(?i)received .*? from ([^,.;]+)")
-        )
-        for (pattern in patterns) {
-            val match = pattern.matcher(body)
-            if (match.find()) return match.group(1)?.trim() ?: sender
+        if (requestCode == 7043) {
+            val success = granted(Manifest.permission.RECEIVE_SMS) && (Build.VERSION.SDK_INT < 33 || granted(Manifest.permission.POST_NOTIFICATIONS))
+            ReceiptStore.setNotificationsEnabled(this, success)
+            pending?.success(success)
+            pending = null
         }
-        return if (sender.isBlank() || sender.all { it.isDigit() || it == '+' }) "M-Pesa" else sender
     }
 }
