@@ -21,14 +21,68 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "status" -> result.success(granted(Manifest.permission.READ_SMS))
                 "alerts" -> result.success(ReceiptStore.notificationsEnabled(this) && granted(Manifest.permission.RECEIVE_SMS) && androidx.core.app.NotificationManagerCompat.from(this).areNotificationsEnabled() && (Build.VERSION.SDK_INT < 33 || granted(Manifest.permission.POST_NOTIFICATIONS)))
+                "trackingEnabled" -> result.success(ReceiptStore.trackingEnabled(this))
+                "setTrackingEnabled" -> {
+                    val enabled = call.argument<Boolean>("enabled") == true
+                    ReceiptStore.setTrackingEnabled(this, enabled)
+                    updateSmsObserver()
+                    if (enabled) TrackerStatusNotification.update(this)
+                    else TrackerStatusNotification.dismiss(this)
+                    result.success(enabled)
+                }
                 "theme" -> result.success(ReceiptStore.theme(this))
+                "balancesHidden" -> result.success(ReceiptStore.balancesHidden(this))
+                "setBalancesHidden" -> {
+                    val hidden = call.argument<Boolean>("hidden") == true
+                    ReceiptStore.setBalancesHidden(this, hidden)
+                    result.success(true)
+                }
                 "dailyLimit" -> result.success(ReceiptStore.dailyLimit(this))
+                "accountBalances" -> result.success(ReceiptStore.accountBalances(this))
+                "deleteReceipt" -> {
+                    val receiptId = call.argument<String>("receiptId")
+                        ?: call.argument<String>("code")
+                    if (receiptId == null) result.error("missing_receipt", "Transaction receipt is missing.", null)
+                    else {
+                        val deleted = ReceiptStore.deleteReceipt(this, receiptId)
+                        TrackerStatusNotification.update(this)
+                        result.success(deleted)
+                    }
+                }
+                "restoreReceipt" -> {
+                    val receiptId = call.argument<String>("receiptId")
+                        ?: call.argument<String>("code")
+                    if (receiptId == null) result.error("missing_receipt", "Transaction receipt is missing.", null)
+                    else {
+                        val restored = ReceiptStore.restoreReceipt(this, receiptId)
+                        TrackerStatusNotification.update(this)
+                        result.success(restored)
+                    }
+                }
+                "expenseCategoryData" -> result.success(ReceiptStore.expenseCategoryData(this))
+                "addExpenseCategory" -> {
+                    val name = call.argument<String>("name")
+                    val categories = name?.let { ReceiptStore.addExpenseCategory(this, it) }
+                    if (categories == null) {
+                        result.error("invalid_category", "Enter a category name up to 32 characters.", null)
+                    } else result.success(categories)
+                }
+                "setPartyExpenseCategory" -> {
+                    val party = call.argument<String>("party")
+                    val category = call.argument<String>("category")
+                    if (party == null || category == null ||
+                        !ReceiptStore.setPartyExpenseCategory(this, party, category)
+                    ) {
+                        result.error("invalid_category_assignment", "Choose a saved expense type.", null)
+                    } else result.success(true)
+                }
                 "setDailyLimit" -> {
                     val limit = call.argument<Number>("limit")?.toLong()
                     if (limit == null || limit < 0L) {
                         result.error("invalid_limit", "Enter a non-negative daily limit.", null)
                     } else {
                         ReceiptStore.setDailyLimit(this, limit)
+                        TrackerStatusNotification.update(this)
                         result.success(true)
                     }
                 }
@@ -49,7 +103,10 @@ class MainActivity : FlutterActivity() {
                     val autoUpdate = call.argument<Boolean>("autoUpdate") ?: false
                     if (start == null || end == null || !ReceiptStore.setSyncRange(this, start, end, autoUpdate)) {
                         result.error("invalid_range", "Choose a valid receipt date range.", null)
-                    } else result.success(true)
+                    } else {
+                        TrackerStatusNotification.update(this)
+                        result.success(true)
+                    }
                 }
                 "setTheme" -> {
                     val theme = call.argument<String>("theme")
@@ -62,6 +119,7 @@ class MainActivity : FlutterActivity() {
                     val enabled = call.argument<Boolean>("enabled") == true
                     if (!enabled) {
                         ReceiptStore.setNotificationsEnabled(this, false)
+                        TrackerStatusNotification.dismiss(this)
                         result.success(false)
                     } else {
                         val missing = mutableListOf<String>()
@@ -69,61 +127,43 @@ class MainActivity : FlutterActivity() {
                         if (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)) missing.add(Manifest.permission.POST_NOTIFICATIONS)
                         if (missing.isEmpty()) {
                             ReceiptStore.setNotificationsEnabled(this, true)
+                            TrackerStatusNotification.update(this)
                             result.success(true)
                         } else if (pending != null) result.error("busy", "Permission request in progress.", null)
                         else { pending = result; requestPermissions(missing.toTypedArray(), 7043) }
                     }
                 }
                 "savedReceipts" -> result.success(ReceiptStore.all(this))
+                "deletedReceipts" -> result.success(ReceiptStore.deleted(this))
                 "connect" -> {
                     val permissions = mutableListOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS)
                     if (Build.VERSION.SDK_INT >= 33) permissions.add(Manifest.permission.POST_NOTIFICATIONS)
                     val missing = permissions.filterNot(::granted)
-                    if (missing.isEmpty()) { ReceiptStore.setNotificationsEnabled(this, true); result.success(true) }
+                    if (missing.isEmpty()) {
+                        ReceiptStore.setNotificationsEnabled(this, true)
+                        TrackerStatusNotification.update(this)
+                        result.success(true)
+                    }
                     else if (pending != null) result.error("busy","Permission request in progress",null)
                     else { pending = result; requestPermissions(missing.toTypedArray(), 7042) }
                 }
-                "readSms" -> {
-                    val range = ReceiptStore.syncRange(this)
-                    if (range == null) {
+                "readSms", "readLatestSms", "resyncSms" -> {
+                    if (!ReceiptStore.trackingEnabled(this)) {
+                        result.success(ReceiptStore.all(this))
+                    } else if (ReceiptStore.syncRange(this) == null) {
                         result.error("range_required", "Select a receipt date range first.", null)
-                    } else worker.execute {
-                        try {
-                            ReceiptStore.trimToSavedRange(this)
-                            val pageSize = 500
-                            var beforeId: Long? = null
-                            while (true) {
-                                val selection = if (beforeId == null) "body LIKE ?" else "body LIKE ? AND _id < ?"
-                                val selectionArgs = if (beforeId == null) arrayOf("%Confirmed.%")
-                                else arrayOf("%Confirmed.%", beforeId.toString())
-                                var count = 0
-                                var lastId: Long? = beforeId
-                                contentResolver.query(
-                                    Telephony.Sms.Inbox.CONTENT_URI,
-                                    arrayOf("_id", "body", "date"),
-                                    selection,
-                                    selectionArgs,
-                                    "_id DESC LIMIT $pageSize",
-                                )?.use { cursor ->
-                                    while (cursor.moveToNext() && count < pageSize) {
-                                        lastId = cursor.getLong(0)
-                                        count++
-                                        val receipt = Receipts.parse(
-                                            cursor.getString(1).orEmpty(), cursor.getLong(2),
-                                        ) ?: continue
-                                        val transactionDate = receipt["date"] as Long
-                                        if (transactionDate in range.first..range.second) {
-                                            ReceiptStore.save(this, receipt)
-                                        }
-                                    }
+                    } else {
+                        val fullResync = call.method == "resyncSms"
+                        val range = ReceiptStore.syncRange(this)!!
+                        worker.execute {
+                            try {
+                                syncInboxMessages(range.first, range.second, fullResync)
+                                TrackerStatusNotification.update(this)
+                                runOnUiThread { result.success(ReceiptStore.all(this)) }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    result.error("read", "Unable to read M-Pesa messages", null)
                                 }
-                                if (count < pageSize || lastId == beforeId) break
-                                beforeId = lastId
-                            }
-                            runOnUiThread { result.success(ReceiptStore.all(this)) }
-                        } catch (e: Exception) {
-                            runOnUiThread {
-                                result.error("read", "Unable to read M-Pesa messages", null)
                             }
                         }
                     }
@@ -132,16 +172,82 @@ class MainActivity : FlutterActivity() {
             }
         }
     }
+
+    private fun syncInboxMessages(start: Long, end: Long, fullResync: Boolean) {
+        if (!ReceiptStore.trackingEnabled(this)) return
+        val inbox = Telephony.Sms.Inbox.CONTENT_URI
+        val maxId = contentResolver.query(inbox, arrayOf("_id"), null, null, "_id DESC LIMIT 1")
+            ?.use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else 0L }
+            ?: 0L
+        val previousCursor = ReceiptStore.inboxCursor(this)
+        val initialSync = previousCursor == null
+        val rescanAll = fullResync || initialSync
+        if (fullResync && ReceiptStore.trackingEnabled(this)) {
+            ReceiptStore.prepareFullResync(this, start, end)
+        }
+
+        if (maxId > 0L) {
+            val pageSize = 500
+            var afterId = if (rescanAll) 0L else previousCursor ?: maxId
+            while (afterId < maxId) {
+                val selection = "_id > ? AND _id <= ? AND (body LIKE ? OR body LIKE ?)"
+                val selectionArgs = arrayOf(
+                    afterId.toString(),
+                    maxId.toString(),
+                    "%Confirmed.%",
+                    "%Confirmed,%",
+                )
+                var count = 0
+                var lastId = afterId
+                contentResolver.query(
+                    inbox,
+                    arrayOf("_id", "body", "date"),
+                    selection,
+                    selectionArgs,
+                    "_id ASC LIMIT $pageSize",
+                )?.use { cursor ->
+                    while (cursor.moveToNext()) {
+                        if (!ReceiptStore.trackingEnabled(this)) break
+                        val smsId = cursor.getLong(0)
+                        lastId = smsId
+                        count++
+                        val receipt = Receipts.parse(
+                            cursor.getString(1).orEmpty(), cursor.getLong(2),
+                        ) ?: continue
+                        val transactionDate = receipt["date"] as Long
+                        if (transactionDate in start..end) ReceiptStore.save(this, receipt)
+                    }
+                }
+                if (count < pageSize || lastId <= afterId) break
+                afterId = lastId
+            }
+        }
+        if (ReceiptStore.trackingEnabled(this)) {
+            ReceiptStore.saveInboxCursor(this, maxId)
+        }
+    }
+
     private var observing = false
     private val inboxObserver = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) { changed?.invoke() }
     }
-    override fun onResume() {
-        super.onResume()
-        if (!observing && granted(Manifest.permission.READ_SMS)) {
+
+    private fun updateSmsObserver() {
+        val shouldObserve = ReceiptStore.trackingEnabled(this) &&
+            granted(Manifest.permission.READ_SMS)
+        if (shouldObserve && !observing) {
             contentResolver.registerContentObserver(Telephony.Sms.CONTENT_URI, true, inboxObserver)
             observing = true
+        } else if (!shouldObserve && observing) {
+            contentResolver.unregisterContentObserver(inboxObserver)
+            observing = false
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        TrackerStatusNotification.update(this)
+        updateSmsObserver()
     }
     override fun onPause() {
         if (observing) { contentResolver.unregisterContentObserver(inboxObserver); observing = false }
@@ -153,12 +259,15 @@ class MainActivity : FlutterActivity() {
         if (requestCode == 7042) {
             val success = granted(Manifest.permission.READ_SMS)
             if (success) ReceiptStore.setNotificationsEnabled(this, true)
+            TrackerStatusNotification.update(this)
             pending?.success(success)
             pending = null
         }
         if (requestCode == 7043) {
             val success = granted(Manifest.permission.RECEIVE_SMS) && (Build.VERSION.SDK_INT < 33 || granted(Manifest.permission.POST_NOTIFICATIONS))
             ReceiptStore.setNotificationsEnabled(this, success)
+            if (success) TrackerStatusNotification.update(this)
+            else TrackerStatusNotification.dismiss(this)
             pending?.success(success)
             pending = null
         }

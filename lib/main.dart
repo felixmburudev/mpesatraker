@@ -5,6 +5,17 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 const platform = MethodChannel('pesa_track/sms');
+const _defaultExpenseCategories = [
+  'Food',
+  'Transport',
+  'Rent',
+  'Bills & utilities',
+  'Shopping',
+  'Entertainment & leisure',
+  'Health & medication',
+  'Education',
+  'Other',
+];
 
 void main() => runApp(const PesaTrackApp());
 
@@ -49,7 +60,7 @@ class _PesaTrackAppState extends State<PesaTrackApp> {
 
   @override
   Widget build(BuildContext context) => MaterialApp(
-        title: 'PesaTrack',
+        title: 'M-Pesa Tracker',
         debugShowCheckedModeBanner: false,
         themeMode: _themeMode,
         theme: _makeTheme(Brightness.light),
@@ -143,14 +154,14 @@ class _LaunchFlowState extends State<LaunchFlow> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   const Text(
-                    'Before using PesaTrack, please review how it handles your information.',
+                    'Before using M-Pesa Tracker, please review how it handles your information.',
                   ),
                   const SizedBox(height: 14),
                   const Text(
-                    '• PesaTrack reads M-Pesa receipt SMS on this phone to build your expense records.\n\n'
+                    '• M-Pesa Tracker reads M-Pesa receipt SMS on this phone to build your expense records.\n\n'
                     '• Only transactions dated inside the range you choose are saved. Changing the range removes saved transactions outside it.\n\n'
-                    '• SMS and financial records stay in local app storage. PesaTrack has no ads and does not upload or sell your records.\n\n'
-                    '• SMS access is required to sync. Notifications are optional. PesaTrack does not send or change payments.',
+                    '• SMS and financial records stay in local app storage. M-Pesa Tracker has no ads and does not upload or sell your records.\n\n'
+                    '• SMS access is required to sync. Notifications are optional. M-Pesa Tracker does not send or change payments.',
                   ),
                   const SizedBox(height: 12),
                   CheckboxListTile(
@@ -331,7 +342,7 @@ class _AnimatedSplashState extends State<_AnimatedSplash>
 
   @override
   Widget build(BuildContext context) => Scaffold(
-        backgroundColor: const Color(0xFF0F3D31),
+        backgroundColor: const Color(0xFFF4F8F9),
         body: Center(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -342,32 +353,29 @@ class _AnimatedSplashState extends State<_AnimatedSplash>
                 child: AnimatedBuilder(
                   animation: _animation,
                   builder: (context, child) => CustomPaint(
-                    painter: _OrbitPainter(_animation.value),
+                    foregroundPainter: _OrbitPainter(_animation.value),
                     child: child,
                   ),
                   child: Center(
-                    child: Container(
-                      width: 104,
-                      height: 104,
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF176D52),
-                        borderRadius: BorderRadius.circular(32),
+                    child: Padding(
+                      padding: const EdgeInsets.all(23),
+                      child: Image.asset(
+                        'assets/images/mpesa_tracker_splash.png',
+                        fit: BoxFit.contain,
                       ),
-                      child: const Icon(Icons.account_balance_wallet_rounded,
-                          color: Colors.white, size: 54),
                     ),
                   ),
                 ),
               ),
               const SizedBox(height: 14),
-              const Text('PesaTrack',
+              const Text('M-Pesa Tracker',
                   style: TextStyle(
-                      color: Colors.white,
+                      color: Color(0xFF0F3D31),
                       fontSize: 30,
                       fontWeight: FontWeight.w800)),
               const SizedBox(height: 6),
               const Text('Your money, in focus',
-                  style: TextStyle(color: Colors.white70, fontSize: 15)),
+                  style: TextStyle(color: Color(0xFF48645D), fontSize: 15)),
             ],
           ),
         ),
@@ -386,7 +394,7 @@ class _OrbitPainter extends CustomPainter {
       center,
       radius,
       Paint()
-        ..color = Colors.white24
+        ..color = const Color(0x240F3D31)
         ..style = PaintingStyle.stroke
         ..strokeWidth = 2,
     );
@@ -417,9 +425,21 @@ class DashboardPage extends StatefulWidget {
 class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   static const _transactionPageSize = 40;
   List<Map> rows = [];
+  int? _lastFulizaDebt;
+  int? _lastMpesaBalance;
+  int? _lastMpesaBalanceAt;
+  int? _lastShwariBalance;
+  int? _lastShwariBalanceAt;
+  int? _lastPochiBalance;
+  int? _lastPochiBalanceAt;
   bool busy = false, connected = false, alerts = false;
-  bool queued = false, queuedRequest = false, queuedSync = false;
+  bool trackingEnabled = true, updatingTracking = false;
+  bool queued = false,
+      queuedRequest = false,
+      queuedSync = false,
+      queuedFullResync = false;
   bool updatingAlerts = false;
+  bool _balancesHidden = false;
   int selectedTab = 0;
   int _transactionPage = 0;
   String _transactionSearch = '';
@@ -429,13 +449,17 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   String _feeSearch = '';
   int _transferPage = 0;
   int _feePage = 0;
-  bool _feesExpanded = false;
   bool _savingLimit = false;
   int? _dailyLimit;
+  List<String> _expenseCategories = _defaultExpenseCategories;
+  Map<String, String> _partyExpenseCategories = {};
+  String? _categoryError;
   final TextEditingController _transactionSearchController =
       TextEditingController();
   final TextEditingController _feeSearchController = TextEditingController();
   final TextEditingController _dailyLimitController = TextEditingController();
+  final TextEditingController _expenseCategoryController =
+      TextEditingController();
   DateTime? rangeStart;
   DateTime? rangeEnd;
   String? error;
@@ -460,8 +484,63 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       }
     });
     _loadDailyLimit();
+    _loadExpenseCategories();
+    _loadBalanceVisibility();
+    _loadTrackingState();
     refresh(syncInbox: true);
     _scheduleMidnightRefresh();
+  }
+
+  Future<void> _loadBalanceVisibility() async {
+    try {
+      final hidden =
+          await platform.invokeMethod<bool>('balancesHidden') ?? false;
+      if (mounted) setState(() => _balancesHidden = hidden);
+    } on PlatformException {
+      // Keep balances visible if this preference cannot be loaded.
+    }
+  }
+
+  Future<void> _toggleBalanceVisibility() async {
+    final hidden = !_balancesHidden;
+    setState(() => _balancesHidden = hidden);
+    try {
+      await platform
+          .invokeMethod<bool>('setBalancesHidden', {'hidden': hidden});
+    } on PlatformException {
+      // The visibility change remains active for this app session.
+    }
+  }
+
+  Future<void> _loadTrackingState() async {
+    try {
+      final enabled =
+          await platform.invokeMethod<bool>('trackingEnabled') ?? true;
+      if (mounted) setState(() => trackingEnabled = enabled);
+    } on PlatformException {
+      // Leave tracking enabled if the saved preference cannot be read.
+    }
+  }
+
+  Future<void> _setTrackingEnabled(bool enabled) async {
+    setState(() {
+      updatingTracking = true;
+      error = null;
+    });
+    try {
+      final saved = await platform
+              .invokeMethod<bool>('setTrackingEnabled', {'enabled': enabled}) ??
+          false;
+      if (!mounted) return;
+      setState(() => trackingEnabled = saved);
+      await refresh(syncInbox: saved);
+    } on PlatformException catch (e) {
+      if (mounted) {
+        setState(() => error = e.message ?? 'Tracking could not be updated.');
+      }
+    } finally {
+      if (mounted) setState(() => updatingTracking = false);
+    }
   }
 
   @override
@@ -515,15 +594,21 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     _transactionSearchController.dispose();
     _feeSearchController.dispose();
     _dailyLimitController.dispose();
+    _expenseCategoryController.dispose();
     platform.setMethodCallHandler(null);
     super.dispose();
   }
 
-  Future<void> refresh({bool request = false, bool syncInbox = false}) async {
+  Future<void> refresh({
+    bool request = false,
+    bool syncInbox = false,
+    bool fullResync = false,
+  }) async {
     if (busy) {
       queued = true;
       queuedRequest = queuedRequest || request;
       queuedSync = queuedSync || syncInbox;
+      queuedFullResync = queuedFullResync || fullResync;
       return;
     }
     setState(() {
@@ -535,14 +620,33 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           await platform.invokeMethod<bool>(request ? 'connect' : 'status') ??
               false;
       final enabled = await platform.invokeMethod<bool>('alerts') ?? false;
+      final tracking =
+          await platform.invokeMethod<bool>('trackingEnabled') ?? true;
       final data = allowed && syncInbox
-          ? await platform.invokeListMethod<dynamic>('readSms')
+          ? await platform.invokeListMethod<dynamic>(
+              fullResync ? 'resyncSms' : 'readLatestSms')
           : await platform.invokeListMethod<dynamic>('savedReceipts');
+      final accountBalances =
+          await platform.invokeMapMethod<String, dynamic>('accountBalances');
       if (mounted) {
         setState(() {
           connected = allowed;
           alerts = enabled;
+          trackingEnabled = tracking;
           rows = data?.whereType<Map>().toList() ?? [];
+          _lastFulizaDebt = (accountBalances?['fulizaDebt'] as num?)?.toInt();
+          _lastMpesaBalance =
+              (accountBalances?['mpesaBalance'] as num?)?.toInt();
+          _lastMpesaBalanceAt =
+              (accountBalances?['mpesaBalanceAt'] as num?)?.toInt();
+          _lastShwariBalance =
+              (accountBalances?['shwariBalance'] as num?)?.toInt();
+          _lastShwariBalanceAt =
+              (accountBalances?['shwariBalanceAt'] as num?)?.toInt();
+          _lastPochiBalance =
+              (accountBalances?['pochiBalance'] as num?)?.toInt();
+          _lastPochiBalanceAt =
+              (accountBalances?['pochiBalanceAt'] as num?)?.toInt();
           if (request && !allowed)
             error =
                 'Allow SMS in Android app permissions to read your receipts.';
@@ -557,10 +661,16 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
         if (queued) {
           final nextRequest = queuedRequest;
           final nextSync = queuedSync;
+          final nextFullResync = queuedFullResync;
           queued = false;
           queuedRequest = false;
           queuedSync = false;
-          refresh(request: nextRequest, syncInbox: nextSync);
+          queuedFullResync = false;
+          refresh(
+            request: nextRequest,
+            syncInbox: nextSync,
+            fullResync: nextFullResync,
+          );
         }
       }
     }
@@ -605,6 +715,298 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       // Daily limit settings remain unavailable only if native storage fails.
     }
   }
+
+  Future<void> _loadExpenseCategories() async {
+    try {
+      final data = await platform
+          .invokeMapMethod<String, dynamic>('expenseCategoryData');
+      if (!mounted || data == null) return;
+      final categories =
+          (data['categories'] as List<dynamic>?)?.whereType<String>().toList();
+      final rawAssignments = data['assignments'];
+      final assignments = rawAssignments is Map
+          ? rawAssignments.map<String, String>(
+              (key, value) => MapEntry(key.toString(), value.toString()))
+          : <String, String>{};
+      setState(() {
+        if (categories != null && categories.isNotEmpty) {
+          _expenseCategories = categories;
+        }
+        _partyExpenseCategories = assignments;
+      });
+    } on PlatformException {
+      // Default categories and automatic suggestions still work offline.
+    }
+  }
+
+  String _partyCategoryKey(String party) =>
+      party.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+
+  String? _suggestExpenseCategory(String? party) {
+    if (party == null || party.trim().isEmpty) return null;
+    final name = party.toLowerCase();
+    bool hasAny(List<String> words) => words.any(
+          (word) => RegExp('\\b${RegExp.escape(word)}\\b').hasMatch(name),
+        );
+    if (hasAny([
+      'food',
+      'hotel',
+      'restaurant',
+      'cafe',
+      'eatery',
+      'kitchen',
+      'pizza',
+      'chicken',
+      'butchery',
+      'grocery',
+      'groceries',
+      'supermarket',
+    ])) {
+      return 'Food';
+    }
+    if (hasAny([
+      'transport',
+      'logistics',
+      'travel',
+      'taxi',
+      'uber',
+      'bolt',
+      'matatu',
+      'bus',
+      'fuel',
+      'petrol',
+      'airline',
+      'express',
+      'courier',
+    ])) {
+      return 'Transport';
+    }
+    if (hasAny(['rent', 'landlord', 'housing', 'apartment', 'property'])) {
+      return 'Rent';
+    }
+    if (hasAny([
+      'bet',
+      'betika',
+      'sportybet',
+      'odibets',
+      'sportpesa',
+      'casino',
+      'netflix',
+      'showmax',
+      'cinema',
+      'leisure',
+      'entertainment',
+      'gaming',
+    ])) {
+      return 'Entertainment & leisure';
+    }
+    if (hasAny([
+      'pharmacy',
+      'chemist',
+      'hospital',
+      'clinic',
+      'medical',
+      'health',
+      'medicine',
+    ])) {
+      return 'Health & medication';
+    }
+    if (hasAny([
+      'water',
+      'electricity',
+      'power',
+      'kplc',
+      'internet',
+      'airtime',
+      'safaricom',
+      'utility',
+    ])) {
+      return 'Bills & utilities';
+    }
+    if (hasAny(['school', 'college', 'university', 'tuition', 'education'])) {
+      return 'Education';
+    }
+    if (hasAny(['shop', 'store', 'mall', 'market'])) return 'Shopping';
+    return null;
+  }
+
+  String? _expenseCategory(Map row) {
+    if (row['kind'] != 'Payment') return null;
+    final party = (row['party'] as String?)?.trim();
+    if (party == null || party.isEmpty) return null;
+    return _partyExpenseCategories[_partyCategoryKey(party)] ??
+        _suggestExpenseCategory(party);
+  }
+
+  Future<void> _setPartyExpenseCategory(
+    String party,
+    String? category,
+  ) async {
+    try {
+      await platform.invokeMethod<bool>('setPartyExpenseCategory', {
+        'party': party,
+        'category': category ?? '',
+      });
+      if (!mounted) return;
+      setState(() {
+        final key = _partyCategoryKey(party);
+        if (category == null) {
+          _partyExpenseCategories.remove(key);
+        } else {
+          _partyExpenseCategories[key] = category;
+        }
+      });
+    } on PlatformException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.message ?? 'Could not save expense type.')),
+        );
+      }
+    }
+  }
+
+  Future<void> _addExpenseCategory() async {
+    final name = _expenseCategoryController.text.trim();
+    if (name.isEmpty || name.length > 32) {
+      setState(() => _categoryError = 'Enter a name up to 32 characters.');
+      return;
+    }
+    try {
+      final categories = await platform.invokeListMethod<String>(
+        'addExpenseCategory',
+        {'name': name},
+      );
+      if (!mounted) return;
+      setState(() {
+        if (categories != null) _expenseCategories = categories;
+        _expenseCategoryController.clear();
+        _categoryError = null;
+      });
+    } on PlatformException catch (e) {
+      if (mounted) {
+        setState(() => _categoryError = e.message ?? 'Could not add type.');
+      }
+    }
+  }
+
+  Future<void> _deleteTransaction(Map row) async {
+    final receiptId = row['receiptId'] as String? ?? row['code'] as String?;
+    if (receiptId == null || receiptId.isEmpty) return;
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Delete transaction?'),
+        content: const Text(
+          'It will be removed from spending reports and wallet balances. You can undo this briefly after deleting it.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton.tonal(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (accepted != true || !mounted) return;
+    try {
+      final deleted = await platform
+              .invokeMethod<bool>('deleteReceipt', {'receiptId': receiptId}) ??
+          false;
+      if (!deleted) return;
+      await refresh(syncInbox: false);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: const Text('Transaction deleted'),
+            duration: const Duration(seconds: 8),
+            action: SnackBarAction(
+              label: 'Undo',
+              onPressed: () => _restoreDeletedTransaction(receiptId),
+            ),
+          ),
+        );
+    } on PlatformException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.message ?? 'Could not delete transaction.')),
+        );
+      }
+    }
+  }
+
+  Future<void> _restoreDeletedTransaction(String receiptId) async {
+    try {
+      await platform
+          .invokeMethod<bool>('restoreReceipt', {'receiptId': receiptId});
+      if (mounted) await refresh(syncInbox: false);
+    } on PlatformException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text(e.message ?? 'Could not restore transaction.')),
+        );
+      }
+    }
+  }
+
+  Widget _expenseCategorySettings() => Card(
+        elevation: 0,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Add your own spending type. A type you choose for a payee is reused for transactions with the same name.',
+              ),
+              const SizedBox(height: 12),
+              Row(children: [
+                Expanded(
+                  child: TextField(
+                    controller: _expenseCategoryController,
+                    maxLength: 32,
+                    textCapitalization: TextCapitalization.sentences,
+                    onSubmitted: (_) => _addExpenseCategory(),
+                    decoration: const InputDecoration(
+                      labelText: 'New spending type',
+                      border: OutlineInputBorder(),
+                      counterText: '',
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton.filledTonal(
+                  tooltip: 'Add spending type',
+                  onPressed: _addExpenseCategory,
+                  icon: const Icon(Icons.add),
+                ),
+              ]),
+              if (_categoryError != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(
+                    _categoryError!,
+                    style:
+                        TextStyle(color: Theme.of(context).colorScheme.error),
+                  ),
+                ),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: _expenseCategories
+                    .map((category) => Chip(label: Text(category)))
+                    .toList(),
+              ),
+            ],
+          ),
+        ),
+      );
 
   String _limitInput(int cents) =>
       '${cents ~/ 100}.${(cents % 100).toString().padLeft(2, '0')}';
@@ -671,7 +1073,7 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
                   style: Theme.of(context).textTheme.titleMedium),
               const SizedBox(height: 4),
               const Text(
-                'With notifications enabled, PesaTrack warns when tracked spending reaches this amount. It cannot block M-Pesa payments.',
+                'With notifications enabled, M-Pesa Tracker warns when tracked spending reaches this amount. It cannot block M-Pesa payments.',
               ),
               const SizedBox(height: 12),
               TextField(
@@ -706,15 +1108,15 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
 
   void _showAbout() => showAboutDialog(
         context: context,
-        applicationName: 'PesaTrack',
+        applicationName: 'M-Pesa Tracker',
         applicationVersion: '1.0.0',
         applicationIcon: const Icon(Icons.account_balance_wallet_rounded),
         applicationLegalese:
-            'M-Pesa receipt data is processed and saved on this phone. PesaTrack has no ads and does not upload your transaction records.',
+            'M-Pesa receipt data is processed and saved on this phone. M-Pesa Tracker has no ads and does not upload your transaction records.',
         children: const [
           SizedBox(height: 12),
           Text(
-            'PesaTrack reads matching SMS receipts only within your selected date range. It does not send or change payments. Daily spending limits provide warnings and cannot prevent a payment.',
+            'M-Pesa Tracker reads matching SMS receipts only within your selected date range. It does not send or change payments. Daily spending limits provide warnings and cannot prevent a payment.',
           ),
         ],
       );
@@ -729,6 +1131,10 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   int _rowFees(Map row) =>
       (row['fee'] as int? ?? 0) + (row['accessFee'] as int? ?? 0);
 
+  int _transactionFee(Map row) => row['fee'] as int? ?? 0;
+
+  int _fulizaInterest(Map row) => row['accessFee'] as int? ?? 0;
+
   int _rowSpending(Map row) {
     final amount = row['amount'] as int? ?? 0;
     if (row['kind'] == 'Payment') return amount + _rowFees(row);
@@ -740,7 +1146,10 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
 
   ({int? outstanding, Map<String, int> repayments}) _debtLedger() {
     final chronological = List<Map>.from(rows);
-    int eventTime(Map row) => row['debtDate'] as int? ?? row['date'] as int;
+    int eventTime(Map row) =>
+        row['debtDate'] as int? ??
+        row['messageDate'] as int? ??
+        row['date'] as int;
     chronological.sort((a, b) => eventTime(a).compareTo(eventTime(b)));
 
     int? outstanding;
@@ -750,17 +1159,17 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       final previousDebt = outstanding;
       if (explicitDebt != null) {
         if (row['kind'] == 'Received' &&
+            row['account'] != 'Pochi' &&
             previousDebt != null &&
             explicitDebt < previousDebt) {
           repayments[row['code'] as String] = previousDebt - explicitDebt;
         }
         outstanding = explicitDebt;
-      } else if (row['kind'] == 'Received' && outstanding != null) {
-        final repaid = math.min(row['amount'] as int, outstanding).toInt();
-        if (repaid > 0) {
-          repayments[row['code'] as String] = repaid;
-          outstanding -= repaid;
-        }
+      } else if (row['kind'] == 'Fuliza repayment' &&
+          row['fulizaFullyRepaid'] == true) {
+        outstanding = 0;
+      } else if (row['kind'] == 'Fuliza repayment' && outstanding != null) {
+        outstanding = math.max(0, outstanding - (row['amount'] as int));
       }
     }
     return (outstanding: outstanding, repayments: repayments);
@@ -856,11 +1265,11 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           totals.putIfAbsent(name.toLowerCase(), () => _PartySummary(name));
       summary.transactionCount++;
       summary.principal += row['amount'] as int;
-      summary.fees += _rowFees(row);
+      summary.fees += _transactionFee(row);
     }
     final summaries = totals.values.toList()
       ..sort((a, b) => kind == 'Payment'
-          ? b.totalPaid.compareTo(a.totalPaid)
+          ? (b.principal + b.fees).compareTo(a.principal + a.fees)
           : b.principal.compareTo(a.principal));
     return summaries;
   }
@@ -885,6 +1294,57 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       }
     }
     return values.values.toList();
+  }
+
+  List<MapEntry<String, int>> _expenseCategoryTotals() {
+    final totals = <String, int>{};
+    for (final row in rows) {
+      if (row['kind'] != 'Payment' && row['kind'] != 'Fuliza') continue;
+      final date = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
+      if (!_inRange(date) || date.isAfter(DateTime.now())) continue;
+      final amount = _rowSpending(row);
+      if (amount <= 0) continue;
+      final category = _expenseCategory(row) ?? 'Uncategorized';
+      totals.update(category, (total) => total + amount,
+          ifAbsent: () => amount);
+    }
+    return totals.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+  }
+
+  Widget _expenseCategoryBreakdown() {
+    final totals = _expenseCategoryTotals();
+    final maxAmount = totals.isEmpty ? 1 : totals.first.value;
+    return Card(
+      elevation: 0,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Spending by type',
+                style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 3),
+            Text(_rangeLabel(context, rangeStart!, rangeEnd!),
+                style: Theme.of(context).textTheme.bodySmall),
+            if (totals.isEmpty)
+              const Padding(
+                padding: EdgeInsets.only(top: 14),
+                child: Text('No spending in this date range yet.'),
+              ),
+            for (final entry in totals) ...[
+              const SizedBox(height: 12),
+              Row(children: [
+                Expanded(child: Text(entry.key)),
+                Text(money(entry.value),
+                    style: const TextStyle(fontWeight: FontWeight.w700)),
+              ]),
+              const SizedBox(height: 5),
+              LinearProgressIndicator(value: entry.value / maxAmount),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _summaryCard(
@@ -937,74 +1397,151 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
         ),
       );
 
-  List<MapEntry<String, int>> _topFeeRecipients() {
-    final totals = <String, int>{};
+  ({
+    int currentSpend,
+    int previousSpend,
+    int? projection,
+    String note,
+    bool hasPreviousMonth,
+  }) _monthlySpendProjection(DateTime now) {
+    final thisMonth = DateTime(now.year, now.month);
+    final nextMonth = DateTime(now.year, now.month + 1);
+    final daysInMonth = nextMonth.difference(thisMonth).inDays;
+    final previousMonth = DateTime(now.year, now.month - 1);
+    final previousMonthEnd = thisMonth.subtract(const Duration(days: 1));
+    final daysInPreviousMonth = thisMonth.difference(previousMonth).inDays;
+
+    var currentSpend = 0;
+    var previousSpend = 0;
     for (final row in rows) {
-      if (row['kind'] != 'Payment') continue;
+      if (row['kind'] != 'Payment' && row['kind'] != 'Fuliza') continue;
       final date = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
-      if (!_inRange(date) || date.isAfter(DateTime.now())) continue;
-      final fees = _rowFees(row);
-      if (fees == 0) continue;
-      final party = (row['party'] as String?)?.trim();
-      final name = party == null || party.isEmpty ? 'Unknown' : party;
-      totals.update(name, (total) => total + fees, ifAbsent: () => fees);
+      if (date.isAfter(now)) continue;
+      final amount = _rowSpending(row);
+      if (date.year == now.year && date.month == now.month) {
+        currentSpend += amount;
+      } else if (date.year == previousMonth.year &&
+          date.month == previousMonth.month) {
+        previousSpend += amount;
+      }
     }
-    final ranked = totals.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-    return ranked.take(3).toList();
+
+    final selectedStart = rangeStart;
+    final selectedEnd = rangeEnd;
+    final currentMonthCovered = selectedStart != null &&
+        selectedEnd != null &&
+        !selectedStart.isAfter(thisMonth) &&
+        !selectedEnd.isBefore(DateTime(now.year, now.month, now.day));
+    final previousMonthCovered = selectedStart != null &&
+        selectedEnd != null &&
+        !selectedStart.isAfter(previousMonth) &&
+        !selectedEnd.isBefore(previousMonthEnd);
+    final completeDays = now.day - 1;
+
+    if (!currentMonthCovered) {
+      return (
+        currentSpend: currentSpend,
+        previousSpend: previousSpend,
+        projection: null,
+        note: 'Select a range covering this month to see a projection.',
+        hasPreviousMonth: previousMonthCovered,
+      );
+    }
+    if (completeDays < 7) {
+      return (
+        currentSpend: currentSpend,
+        previousSpend: previousSpend,
+        projection: null,
+        note: 'A projection appears after the first 7 complete days.',
+        hasPreviousMonth: previousMonthCovered,
+      );
+    }
+
+    final minutesToday = now.hour * 60 + now.minute;
+    final elapsedDayFraction =
+        (completeDays + minutesToday / (24 * 60)).clamp(1.0, daysInMonth);
+    final currentDailyPace = currentSpend / elapsedDayFraction;
+    final currentWeight = previousMonthCovered
+        ? (.35 + .55 * ((completeDays - 7) / math.max(1, daysInMonth - 8)))
+            .clamp(.35, .90)
+        : 1.0;
+    final previousDailyPace =
+        daysInPreviousMonth == 0 ? 0.0 : previousSpend / daysInPreviousMonth;
+    final blendedDailyPace = previousMonthCovered
+        ? currentDailyPace * currentWeight +
+            previousDailyPace * (1 - currentWeight)
+        : currentDailyPace;
+    final projectedSpend = math
+        .max(
+          currentSpend,
+          (blendedDailyPace * daysInMonth).round(),
+        )
+        .toInt();
+    return (
+      currentSpend: currentSpend,
+      previousSpend: previousSpend,
+      projection: projectedSpend,
+      note: previousMonthCovered
+          ? 'Blends this month’s pace with last month’s daily average.'
+          : 'Last month is outside the synced range; using this month’s pace.',
+      hasPreviousMonth: previousMonthCovered,
+    );
   }
 
-  Widget _feeCard(int amount, int transactionCount) {
-    final topRecipients = _topFeeRecipients();
-    return Card(
-      elevation: 0,
-      child: Column(
-        children: [
-          ListTile(
-            onTap: () => setState(() => _feesExpanded = !_feesExpanded),
-            leading: const Icon(Icons.receipt_long_rounded,
-                color: Color(0xFF8F2638)),
-            title: const Text('Transaction fees'),
-            subtitle: Text(
-                '$transactionCount transactions · tap to see top recipients'),
-            trailing: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(money(amount),
-                    style: const TextStyle(
-                        color: Color(0xFF8F2638), fontWeight: FontWeight.w800)),
-                Icon(_feesExpanded ? Icons.expand_less : Icons.expand_more),
-              ],
+  Widget _periodControls(DateTime now) {
+    final start = rangeStart ?? DateTime(now.year, now.month);
+    final end = rangeEnd ?? DateTime(now.year, now.month, now.day);
+    final isMonthToDate = start.year == now.year &&
+        start.month == now.month &&
+        start.day == 1 &&
+        end.year == now.year &&
+        end.month == now.month &&
+        end.day == now.day;
+    return Row(
+      children: [
+        Expanded(
+          child: FilledButton.tonalIcon(
+            onPressed: _pickRange,
+            icon: const Icon(Icons.calendar_month_rounded),
+            label: Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                _rangeLabel(context, start, end),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            style: FilledButton.styleFrom(
+              alignment: Alignment.centerLeft,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+              ),
             ),
           ),
-          if (_feesExpanded) ...[
-            const Divider(height: 1),
-            if (topRecipients.isEmpty)
-              const ListTile(
-                dense: true,
-                title: Text('No recipient fees in this date range.'),
-              ),
-            for (var i = 0; i < topRecipients.length; i++)
-              ListTile(
-                dense: true,
-                leading: CircleAvatar(
-                  radius: 14,
-                  child: Text('${i + 1}', style: const TextStyle(fontSize: 12)),
-                ),
-                title: Text(topRecipients[i].key),
-                trailing: Text(money(topRecipients[i].value),
-                    style: const TextStyle(fontWeight: FontWeight.w700)),
-              ),
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton(
-                onPressed: () => setState(() => selectedTab = 2),
-                child: const Text('View all transaction fees'),
-              ),
-            ),
-          ],
+        ),
+        if (!isMonthToDate) ...[
+          const SizedBox(width: 8),
+          IconButton.filledTonal(
+            tooltip: 'Return to month to date',
+            onPressed: _resetMonthToDate,
+            icon: const Icon(Icons.restart_alt_rounded),
+          ),
         ],
-      ),
+        const SizedBox(width: 8),
+        IconButton.filledTonal(
+          tooltip: 'Refresh latest messages',
+          onPressed: busy || !trackingEnabled
+              ? null
+              : () => refresh(request: !connected, syncInbox: true),
+          icon: busy
+              ? const SizedBox.square(
+                  dimension: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.sync_rounded),
+        ),
+      ],
     );
   }
 
@@ -1114,32 +1651,119 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _balanceCard(int? wallet, int? debt) {
+  Widget _balanceCard(
+    int? wallet,
+    int? shwariWallet,
+    int? pochiWallet,
+    int? debt,
+  ) {
+    final hasBalance = wallet != null ||
+        shwariWallet != null ||
+        pochiWallet != null ||
+        debt != null;
     final balance =
-        wallet == null && debt == null ? null : (wallet ?? 0) - (debt ?? 0);
-    final inDebt = (balance ?? 0) < 0;
-    final tint = inDebt ? const Color(0xFF8F2638) : const Color(0xFF147D5A);
+        (wallet ?? 0) + (shwariWallet ?? 0) + (pochiWallet ?? 0) - (debt ?? 0);
+    final colors = Theme.of(context).colorScheme;
+    final amountLabel = (int? amount) => !_balancesHidden
+        ? amount == null
+            ? '—'
+            : money(amount)
+        : '••••••';
+
+    Widget accountTile(String title, int? amount, {bool isDebt = false}) {
+      final debtColor = const Color(0xFFB3263E);
+      final highlighted = isDebt && (amount ?? 0) > 0;
+      return Expanded(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: highlighted
+                ? debtColor.withValues(alpha: .12)
+                : colors.surfaceContainerHighest.withValues(alpha: .55),
+            borderRadius: BorderRadius.circular(14),
+            border: highlighted
+                ? Border.all(color: debtColor.withValues(alpha: .45))
+                : null,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: highlighted ? debtColor : colors.onSurfaceVariant,
+                  fontSize: 12,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                amountLabel(amount),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: highlighted ? debtColor : colors.onSurface,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
     return Card(
-      color: tint,
+      color: colors.surfaceContainerLow,
       child: Padding(
         padding: const EdgeInsets.all(20),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const Text('M-Pesa balance after Fuliza',
-              style: TextStyle(color: Colors.white70)),
-          const SizedBox(height: 5),
-          Text(balance == null ? 'No balance receipt yet' : money(balance),
-              style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 30,
-                  fontWeight: FontWeight.bold)),
-          const SizedBox(height: 12),
-          Wrap(spacing: 18, runSpacing: 6, children: [
-            Text('Wallet  ${wallet == null ? '—' : money(wallet)}',
-                style: const TextStyle(color: Colors.white)),
-            Text('Fuliza debt  ${debt == null ? '—' : money(debt)}',
-                style: const TextStyle(color: Colors.white)),
-          ]),
-        ]),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Total balance',
+                    style: TextStyle(color: colors.onSurfaceVariant),
+                  ),
+                ),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: _balancesHidden ? 'Show balances' : 'Hide balances',
+                  onPressed: _toggleBalanceVisibility,
+                  icon: Icon(_balancesHidden
+                      ? Icons.visibility_off_outlined
+                      : Icons.visibility_outlined),
+                ),
+              ],
+            ),
+            Text(
+              hasBalance ? amountLabel(balance) : '—',
+              style: TextStyle(
+                color: colors.onSurface,
+                fontSize: 30,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                accountTile('M-Pesa', wallet),
+                const SizedBox(width: 10),
+                accountTile('Pochi', pochiWallet),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                accountTile('M-Shwari savings', shwariWallet),
+                const SizedBox(width: 10),
+                accountTile('Fuliza debt', debt, isDebt: true),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1163,27 +1787,34 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     final repayments = _debtLedger().repayments;
     final start = rangeStart ?? DateTime(now.year, now.month);
     final end = rangeEnd ?? today;
-    int? wallet;
-    int? walletTimestamp;
-    final debt = _debtLedger().outstanding;
-    var rangeIncome = 0, rangeSpent = 0, rangeFees = 0;
+    int? wallet = _lastMpesaBalance;
+    int? walletTimestamp = _lastMpesaBalanceAt;
+    int? shwariWallet = _lastShwariBalance;
+    int? shwariWalletTimestamp = _lastShwariBalanceAt;
+    int? pochiWallet = _lastPochiBalance;
+    int? pochiWalletTimestamp = _lastPochiBalanceAt;
+    final debt = _lastFulizaDebt ?? _debtLedger().outstanding;
+    var rangeIncome = 0, rangeSpent = 0;
     var todayReceived = 0, yesterdayReceived = 0;
     var todaySpent = 0, yesterdaySpent = 0;
-    var incomeCount = 0, outgoingCount = 0, feeTransactionCount = 0;
+    var incomeCount = 0, outgoingCount = 0;
     for (final row in rows) {
       final date = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
       if (date.isAfter(now)) continue;
-      if (walletTimestamp == null && row['wallet'] is int) {
+      if (wallet == null && row['wallet'] is int) {
         wallet = row['wallet'] as int;
         walletTimestamp = row['date'] as int;
       }
+      if (shwariWallet == null && row['shwariWallet'] is int) {
+        shwariWallet = row['shwariWallet'] as int;
+        shwariWalletTimestamp = row['date'] as int;
+      }
+      if (pochiWallet == null && row['pochiWallet'] is int) {
+        pochiWallet = row['pochiWallet'] as int;
+        pochiWalletTimestamp = row['date'] as int;
+      }
       final day = DateTime(date.year, date.month, date.day);
       final inSelectedRange = _inRange(date);
-      if (inSelectedRange) {
-        final fees = _rowFees(row);
-        rangeFees += fees;
-        if (fees > 0) feeTransactionCount++;
-      }
       if (row['kind'] == 'Received' && inSelectedRange) {
         rangeIncome += row['amount'] as int;
         incomeCount++;
@@ -1206,11 +1837,64 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     // subtract the reversal from the most recent SMS balance snapshot.
     if (wallet != null && walletTimestamp != null) {
       for (final row in rows) {
-        if (row['kind'] != 'Reversal' || row['wallet'] is int) continue;
+        if (row['wallet'] is int) continue;
         final timestamp = row['date'] as int;
-        if (timestamp > walletTimestamp &&
-            timestamp <= now.millisecondsSinceEpoch) {
-          wallet = wallet! - (row['amount'] as int? ?? 0) - _rowFees(row);
+        if (timestamp <= walletTimestamp ||
+            timestamp > now.millisecondsSinceEpoch) {
+          continue;
+        }
+        if (row['kind'] == 'Reversal') {
+          final reversal = (row['amount'] as int? ?? 0) + _rowFees(row);
+          wallet = wallet! +
+              (row['reversalDirection'] == 'credit' ? reversal : -reversal);
+        } else if (row['kind'] == 'Account transfer') {
+          final amount = row['amount'] as int? ?? 0;
+          final fee = _rowFees(row);
+          if (row['transferDirection'] == 'M-Pesa to M-Shwari') {
+            wallet = wallet! - amount - fee;
+          } else if (row['transferDirection'] == 'M-Shwari to M-Pesa') {
+            wallet = wallet! + amount - fee;
+          } else if (row['transferDirection'] == 'Pochi to M-Pesa') {
+            wallet = wallet! + amount - fee;
+          } else if (row['transferDirection'] == 'M-Pesa to Pochi') {
+            wallet = wallet! - amount - fee;
+          }
+        }
+      }
+    }
+    if (shwariWallet != null && shwariWalletTimestamp != null) {
+      for (final row in rows) {
+        if (row['kind'] != 'Account transfer' || row['shwariWallet'] is int) {
+          continue;
+        }
+        final timestamp = row['date'] as int;
+        if (timestamp <= shwariWalletTimestamp ||
+            timestamp > now.millisecondsSinceEpoch) {
+          continue;
+        }
+        final amount = row['amount'] as int? ?? 0;
+        if (row['transferDirection'] == 'M-Pesa to M-Shwari') {
+          shwariWallet = shwariWallet! + amount;
+        } else if (row['transferDirection'] == 'M-Shwari to M-Pesa') {
+          shwariWallet = shwariWallet! - amount;
+        }
+      }
+    }
+    if (pochiWallet != null && pochiWalletTimestamp != null) {
+      for (final row in rows) {
+        if (row['kind'] != 'Account transfer' || row['pochiWallet'] is int) {
+          continue;
+        }
+        final timestamp = row['date'] as int;
+        if (timestamp <= pochiWalletTimestamp ||
+            timestamp > now.millisecondsSinceEpoch) {
+          continue;
+        }
+        final amount = row['amount'] as int? ?? 0;
+        if (row['transferDirection'] == 'M-Pesa to Pochi') {
+          pochiWallet = pochiWallet! + amount;
+        } else if (row['transferDirection'] == 'Pochi to M-Pesa') {
+          pochiWallet = pochiWallet! - amount;
         }
       }
     }
@@ -1223,32 +1907,27 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           if (busy)
             const LinearProgressIndicator(
                 semanticsLabel: 'Syncing M-Pesa receipts'),
-          _balanceCard(wallet, debt),
-          Row(children: [
-            Expanded(
-                child: Text(_rangeLabel(context, start, end),
-                    style: Theme.of(context).textTheme.titleMedium)),
-            TextButton.icon(
-                onPressed: _pickRange,
-                icon: const Icon(Icons.date_range),
-                label: const Text('Dates')),
-            if (start.month != now.month ||
-                start.year != now.year ||
-                end.day != now.day)
-              IconButton(
-                  onPressed: _resetMonthToDate,
-                  tooltip: 'Month to date',
-                  icon: const Icon(Icons.restart_alt)),
-          ]),
-          Align(
-            alignment: Alignment.centerRight,
-            child: TextButton.icon(
-              onPressed: busy
-                  ? null
-                  : () => refresh(request: !connected, syncInbox: true),
-              icon: const Icon(Icons.sync_rounded),
-              label: const Text('Sync selected dates'),
+          _periodControls(now),
+          if (!trackingEnabled)
+            Card(
+              elevation: 0,
+              child: ListTile(
+                leading: const Icon(Icons.pause_circle_outline_rounded),
+                title: const Text('M-Pesa tracking is paused'),
+                subtitle: const Text(
+                    'Messages and wallet balances will stay unchanged.'),
+                trailing: TextButton(
+                  onPressed: () => setState(() => selectedTab = 4),
+                  child: const Text('Settings'),
+                ),
+              ),
             ),
+          const SizedBox(height: 12),
+          _balanceCard(
+            wallet,
+            shwariWallet,
+            pochiWallet,
+            debt,
           ),
           Row(children: [
             _dailyFlowCard(
@@ -1275,7 +1954,6 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
                 icon: Icons.payments_outlined),
           ]),
           _dailyLimitCard(todaySpent),
-          _feeCard(rangeFees, feeTransactionCount),
           if (rangeIncome > 0)
             Padding(
               padding: const EdgeInsets.only(left: 4, top: 2, bottom: 12),
@@ -1316,8 +1994,9 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
                           )),
                     ],
                   ))),
+          _expenseCategoryBreakdown(),
           if (error != null) Text(error!),
-          if (!connected || !alerts)
+          if (trackingEnabled && (!connected || !alerts))
             FilledButton.icon(
                 onPressed:
                     busy ? null : () => refresh(request: true, syncInbox: true),
@@ -1334,7 +2013,7 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
               .where((row) => _inRange(
                   DateTime.fromMillisecondsSinceEpoch(row['date'] as int)))
               .take(5))
-            _activityTile(row, repayments),
+            _activityTile(row, repayments, allowDelete: true),
           if (rows.isNotEmpty)
             Align(
               alignment: Alignment.centerRight,
@@ -1355,8 +2034,14 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
         Text(label, style: Theme.of(context).textTheme.labelMedium),
       ]);
 
-  Widget _activityTile(Map row, Map<String, int> repayments) {
+  Widget _activityTile(
+    Map row,
+    Map<String, int> repayments, {
+    bool allowCategoryEdit = false,
+    bool allowDelete = false,
+  }) {
     final kind = row['kind'] as String? ?? 'M-Pesa activity';
+    final reversalDirection = row['reversalDirection'] as String? ?? 'debit';
     final party = (row['party'] as String?)?.trim();
     final date = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
     final localizations = MaterialLocalizations.of(context);
@@ -1365,10 +2050,12 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           ? 'M-Pesa received'
           : 'Received from $party',
       'Payment' => party == null || party.isEmpty ? 'M-Pesa payment' : party,
+      'Account transfer' => 'Account transfer',
       'Fuliza' => 'Fuliza used',
-      'Reversal' => party == null || party.isEmpty
-          ? 'M-Pesa reversal'
-          : 'Reversal · $party',
+      'Fuliza repayment' => 'Fuliza repayment',
+      'Reversal' => reversalDirection == 'credit'
+          ? 'Reversal credited to M-Pesa'
+          : 'Reversal debited from M-Pesa',
       'Balance update' => 'Balance updated',
       _ => kind,
     };
@@ -1376,6 +2063,17 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       row['code'] as String? ?? '',
       '${localizations.formatShortDate(date)} ${localizations.formatTimeOfDay(TimeOfDay.fromDateTime(date))}',
     ];
+    if (kind == 'Payment' || kind == 'Received') {
+      final account = row['account'] as String?;
+      if (account != null && account != 'M-Pesa') {
+        details.add(kind == 'Received'
+            ? 'Into $account wallet'
+            : 'Paid from $account wallet');
+      }
+    }
+    if (kind == 'Fuliza repayment') {
+      details.add('Applied to outstanding Fuliza debt');
+    }
     if (kind == 'Payment' && row['paidByFuliza'] == true) {
       details.add('Paid by Fuliza');
       final financedAmount = row['fulizaAmount'] as int?;
@@ -1383,41 +2081,113 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
         details.add('Fuliza financed ${money(financedAmount)}');
       }
     }
+    if (kind == 'Account transfer') {
+      details.add(row['transferDirection'] as String? ?? 'Between accounts');
+    }
     final transactionFee = row['fee'] as int? ?? 0;
     final accessFee = row['accessFee'] as int? ?? 0;
-    if (kind == 'Reversal')
-      details.add('Reversed amount ${money(row['amount'] as int? ?? 0)}');
+    if (kind == 'Reversal') {
+      details.add(reversalDirection == 'credit'
+          ? 'Money returned to your wallet'
+          : 'Money removed from your wallet');
+    }
     if (transactionFee > 0)
       details.add('Transaction fee ${money(transactionFee)}');
-    if (accessFee > 0) details.add('Fuliza fee ${money(accessFee)}');
+    if (accessFee > 0) details.add('Fuliza interest ${money(accessFee)}');
     final repayment = repayments[row['code'] as String?];
     if (kind == 'Received' && repayment != null && repayment > 0) {
       details.add('Fuliza repaid ${money(repayment)}');
     }
     final amount = row['amount'] as int? ?? 0;
-    final outgoing =
-        kind == 'Payment' || kind == 'Fuliza' || kind == 'Reversal';
+    final expenseCategory = _expenseCategory(row);
+    final outgoing = kind == 'Payment' ||
+        kind == 'Fuliza' ||
+        kind == 'Reversal' && reversalDirection != 'credit' ||
+        kind == 'Fuliza repayment';
     final value = kind == 'Balance update'
         ? null
         : kind == 'Reversal'
-            ? -(amount + _rowFees(row))
-            : outgoing
-                ? -_rowSpending(row)
-                : amount;
+            ? reversalDirection == 'credit'
+                ? amount + _rowFees(row)
+                : -(amount + _rowFees(row))
+            : kind == 'Fuliza repayment'
+                ? -amount
+                : outgoing
+                    ? -_rowSpending(row)
+                    : amount;
+    final amountWidget = value == null
+        ? const Text('—')
+        : Text(money(value),
+            style: TextStyle(
+                color: outgoing
+                    ? const Color(0xFF8F2638)
+                    : kind == 'Received' ||
+                            kind == 'Reversal' && reversalDirection == 'credit'
+                        ? const Color(0xFF147D5A)
+                        : null,
+                fontWeight: FontWeight.w700));
     return ListTile(
       contentPadding: EdgeInsets.zero,
       title: Text(title),
-      subtitle: Text(details.where((item) => item.isNotEmpty).join(' · ')),
-      trailing: value == null
-          ? const Text('—')
-          : Text(money(value),
-              style: TextStyle(
-                  color: outgoing
-                      ? const Color(0xFF8F2638)
-                      : kind == 'Received'
-                          ? const Color(0xFF147D5A)
-                          : null,
-                  fontWeight: FontWeight.w700)),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(details.where((item) => item.isNotEmpty).join(' · ')),
+          if (kind == 'Payment' && !allowCategoryEdit)
+            Text('Type: ${expenseCategory ?? 'Uncategorized'}'),
+          if (kind == 'Payment' &&
+              allowCategoryEdit &&
+              party != null &&
+              party.isNotEmpty)
+            DropdownButton<String>(
+              value: expenseCategory ?? '',
+              isDense: true,
+              isExpanded: true,
+              icon: const Icon(Icons.arrow_drop_down),
+              items: [
+                const DropdownMenuItem(
+                  value: '',
+                  child: Text(
+                    'Type: Uncategorized',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                ..._expenseCategories.map(
+                  (category) => DropdownMenuItem(
+                    value: category,
+                    child: Text(
+                      'Type: $category',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ),
+              ],
+              onChanged: (category) => _setPartyExpenseCategory(
+                party,
+                category == null || category.isEmpty ? null : category,
+              ),
+            ),
+        ],
+      ),
+      trailing: allowDelete
+          ? Row(mainAxisSize: MainAxisSize.min, children: [
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 92),
+                child: FittedBox(fit: BoxFit.scaleDown, child: amountWidget),
+              ),
+              IconButton(
+                tooltip: 'Delete transaction',
+                onPressed: () => _deleteTransaction(row),
+                constraints:
+                    const BoxConstraints.tightFor(width: 40, height: 40),
+                padding: EdgeInsets.zero,
+                icon: const Icon(Icons.delete_outline_rounded),
+              ),
+            ])
+          : amountWidget,
     );
   }
 
@@ -1432,7 +2202,8 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       if (_transactionFilter == 'Sent / paid' &&
           row['kind'] != 'Payment' &&
           row['kind'] != 'Fuliza' &&
-          row['kind'] != 'Reversal') {
+          row['kind'] != 'Reversal' &&
+          row['kind'] != 'Fuliza repayment') {
         return false;
       }
       if (query.isEmpty) return true;
@@ -1440,6 +2211,8 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
         row['party'],
         row['code'],
         row['kind'],
+        row['account'],
+        row['transferDirection'],
         row['paidByFuliza'] == true ? 'paid by fuliza' : '',
       ]
           .whereType<Object>()
@@ -1465,7 +2238,8 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
               ? 0
               : row['kind'] == 'Payment' ||
                       row['kind'] == 'Fuliza' ||
-                      row['kind'] == 'Reversal'
+                      row['kind'] == 'Reversal' ||
+                      row['kind'] == 'Fuliza repayment'
                   ? 1
                   : 2;
           final kindOrder = receivedRank(a) - receivedRank(b);
@@ -1473,7 +2247,8 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
         case 'Sent / paid first':
           int outgoingRank(Map row) => row['kind'] == 'Payment' ||
                   row['kind'] == 'Fuliza' ||
-                  row['kind'] == 'Reversal'
+                  row['kind'] == 'Reversal' ||
+                  row['kind'] == 'Fuliza repayment'
               ? 0
               : row['kind'] == 'Received'
                   ? 1
@@ -1575,7 +2350,9 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           const Padding(
               padding: EdgeInsets.only(top: 20),
               child: Text('No transactions match this search and date range.')),
-        for (final row in pageItems) _activityTile(row, repayments),
+        for (final row in pageItems)
+          _activityTile(row, repayments,
+              allowCategoryEdit: true, allowDelete: true),
         if (selected.isNotEmpty)
           Row(
             children: [
@@ -1603,15 +2380,18 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   }
 
   Widget _transfers() {
+    final accountMoves = _transferFlow == 'Between accounts';
     final incoming = _transferFlow == 'Money in';
     final selected = rows.where((row) {
       final date = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
       if (!_inRange(date) || date.isAfter(DateTime.now())) return false;
+      if (accountMoves) return row['kind'] == 'Account transfer';
       return incoming
           ? row['kind'] == 'Received'
           : row['kind'] == 'Payment' ||
               row['kind'] == 'Fuliza' ||
-              row['kind'] == 'Reversal';
+              row['kind'] == 'Reversal' ||
+              row['kind'] == 'Fuliza repayment';
     }).toList()
       ..sort((a, b) => (b['date'] as int).compareTo(a['date'] as int));
     const pageSize = 40;
@@ -1639,6 +2419,8 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           segments: const [
             ButtonSegment(value: 'Money in', label: Text('Money in')),
             ButtonSegment(value: 'Money out', label: Text('Money out')),
+            ButtonSegment(
+                value: 'Between accounts', label: Text('Between accounts')),
           ],
           selected: {_transferFlow},
           onSelectionChanged: (selection) => setState(() {
@@ -1653,7 +2435,13 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           const Padding(
               padding: EdgeInsets.only(top: 18),
               child: Text('No transfers in this date range.')),
-        for (final row in pageItems) _activityTile(row, repayments),
+        for (final row in pageItems)
+          _activityTile(
+            row,
+            repayments,
+            allowCategoryEdit: !incoming && !accountMoves,
+            allowDelete: true,
+          ),
         if (selected.isNotEmpty)
           Row(children: [
             Text('${first + 1}–$last of ${selected.length}'),
@@ -1678,22 +2466,38 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _fees() {
+  Widget _insights(DateTime now) {
     final query = _feeSearch.trim().toLowerCase();
-    final summaries = _partyTotals('Payment')
-        .where((summary) =>
-            summary.fees > 0 &&
-            (query.isEmpty || summary.name.toLowerCase().contains(query)))
+    final allSummaries = _partyTotals('Payment')
+        .where((summary) => summary.fees > 0)
         .toList()
       ..sort((a, b) => b.fees.compareTo(a.fees));
-    final payments = rows.where((row) {
+    final summaries = allSummaries
+        .where((summary) =>
+            (query.isEmpty || summary.name.toLowerCase().contains(query)))
+        .toList();
+    final feeRows = rows.where((row) {
       final date = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
       return row['kind'] == 'Payment' &&
           _inRange(date) &&
-          !date.isAfter(DateTime.now());
+          !date.isAfter(DateTime.now()) &&
+          _transactionFee(row) > 0;
+    }).toList();
+    final totalFees =
+        feeRows.fold<int>(0, (sum, row) => sum + _transactionFee(row));
+    final interestRows = rows.where((row) {
+      final date = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
+      final isFulizaPayment = row['kind'] == 'Fuliza' ||
+          row['kind'] == 'Payment' && row['paidByFuliza'] == true;
+      return isFulizaPayment &&
+          _inRange(date) &&
+          !date.isAfter(DateTime.now()) &&
+          _fulizaInterest(row) > 0;
     });
-    final totalFees = payments.fold<int>(0, (sum, row) => sum + _rowFees(row));
-    final feeTransactions = payments.where((row) => _rowFees(row) > 0).length;
+    final totalInterest =
+        interestRows.fold<int>(0, (sum, row) => sum + _fulizaInterest(row));
+    final interestCount = interestRows.length;
+    final projection = _monthlySpendProjection(now);
     const pageSize = 30;
     final pageCount =
         math.max(1, (summaries.length + pageSize - 1) ~/ pageSize).toInt();
@@ -1701,32 +2505,154 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     final first = page * pageSize;
     final pageItems = summaries.skip(first).take(pageSize).toList();
     final last = math.min(first + pageItems.length, summaries.length).toInt();
+    final topAccounts = allSummaries.take(5).toList();
+    Widget metricCard({
+      required String title,
+      required int amount,
+      required IconData icon,
+      required Color color,
+      required String detail,
+    }) =>
+        Expanded(
+          child: Card(
+            elevation: 0,
+            child: Padding(
+              padding: const EdgeInsets.all(15),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(icon, color: color, size: 20),
+                  const SizedBox(height: 12),
+                  Text(title, style: Theme.of(context).textTheme.labelLarge),
+                  const SizedBox(height: 5),
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      money(amount),
+                      style: TextStyle(
+                        color: color,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 18,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(detail, style: Theme.of(context).textTheme.bodySmall),
+                ],
+              ),
+            ),
+          ),
+        );
+
+    final localizations = MaterialLocalizations.of(context);
+    final monthTitle = localizations.formatMonthYear(now);
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
       children: [
-        Text('Transaction fees',
-            style: Theme.of(context).textTheme.headlineSmall),
+        Text('Analytics', style: Theme.of(context).textTheme.headlineSmall),
+        const SizedBox(height: 10),
+        _periodControls(now),
+        const SizedBox(height: 12),
+        Card(
+          elevation: 0,
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(children: [
+                  const Icon(Icons.insights_rounded, color: Color(0xFF147D5A)),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Text('$monthTitle spending outlook',
+                        style: Theme.of(context).textTheme.titleMedium),
+                  ),
+                ]),
+                const SizedBox(height: 15),
+                Text(
+                  projection.projection == null
+                      ? 'Not enough data yet'
+                      : money(projection.projection!),
+                  style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                        fontWeight: FontWeight.w800,
+                        color: Theme.of(context).colorScheme.primary,
+                      ),
+                ),
+                const SizedBox(height: 4),
+                Text('Estimated total spending this month'),
+                const SizedBox(height: 12),
+                if (projection.projection != null)
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: LinearProgressIndicator(
+                      minHeight: 8,
+                      value: projection.projection == 0
+                          ? 0
+                          : (projection.currentSpend / projection.projection!)
+                              .clamp(0.0, 1.0)
+                              .toDouble(),
+                    ),
+                  ),
+                const SizedBox(height: 8),
+                Text('Spent so far · ${money(projection.currentSpend)}'),
+                if (projection.hasPreviousMonth)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child:
+                        Text('Last month · ${money(projection.previousSpend)}'),
+                  ),
+                const SizedBox(height: 6),
+                Text(projection.note,
+                    style: Theme.of(context).textTheme.bodySmall),
+              ],
+            ),
+          ),
+        ),
         Row(children: [
-          Expanded(
-              child: Text(_rangeLabel(context, rangeStart!, rangeEnd!),
-                  style: Theme.of(context).textTheme.titleMedium)),
-          TextButton.icon(
-              onPressed: _pickRange,
-              icon: const Icon(Icons.date_range),
-              label: const Text('Dates')),
+          metricCard(
+            title: 'Transaction fees',
+            amount: totalFees,
+            icon: Icons.receipt_long_rounded,
+            color: const Color(0xFF8F2638),
+            detail: '${feeRows.length} fee-bearing transactions',
+          ),
+          metricCard(
+            title: 'Fuliza interest',
+            amount: totalInterest,
+            icon: Icons.percent_rounded,
+            color: const Color(0xFFB26A00),
+            detail: '$interestCount access fee charges',
+          ),
         ]),
         Card(
           elevation: 0,
-          child: ListTile(
-            title: const Text('Fees in selected range'),
-            subtitle: Text('$feeTransactions fee-bearing transactions'),
-            trailing: Text(money(totalFees),
-                style: const TextStyle(
-                    color: Color(0xFF8F2638), fontWeight: FontWeight.w800)),
+          child: ExpansionTile(
+            leading: const Icon(Icons.leaderboard_rounded),
+            title: const Text('Top recipients by transaction fees'),
+            subtitle: Text('${topAccounts.length} highest fee totals'),
+            children: [
+              if (topAccounts.isEmpty)
+                const ListTile(title: Text('No recipient fees in this range.')),
+              for (var i = 0; i < topAccounts.length; i++)
+                ListTile(
+                  dense: true,
+                  leading: CircleAvatar(
+                    radius: 15,
+                    child: Text('${i + 1}'),
+                  ),
+                  title: Text(topAccounts[i].name),
+                  subtitle:
+                      Text('${topAccounts[i].transactionCount} transactions'),
+                  trailing: Text(money(topAccounts[i].fees),
+                      style: const TextStyle(fontWeight: FontWeight.w700)),
+                ),
+            ],
           ),
         ),
-        const Text('Fees grouped by person, business, or account.'),
-        const SizedBox(height: 12),
+        Text('Transaction fees by recipient',
+            style: Theme.of(context).textTheme.titleLarge),
+        const SizedBox(height: 8),
         TextField(
           controller: _feeSearchController,
           onChanged: (value) => setState(() {
@@ -1734,7 +2660,7 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
             _feePage = 0;
           }),
           decoration: InputDecoration(
-            hintText: 'Search a person, business, or account',
+            hintText: 'Search a recipient or business',
             prefixIcon: const Icon(Icons.search),
             suffixIcon: _feeSearch.isEmpty
                 ? null
@@ -1753,7 +2679,7 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           ),
         ),
         const SizedBox(height: 10),
-        Text('${summaries.length} accounts with fees',
+        Text('${summaries.length} recipients with fees',
             style: Theme.of(context).textTheme.labelLarge),
         if (pageItems.isEmpty)
           const Padding(
@@ -1767,13 +2693,14 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
               leading: const CircleAvatar(child: Icon(Icons.storefront)),
               title: Text(summary.name),
               subtitle: Text(
-                  '${summary.transactionCount} transactions · Total paid ${money(summary.totalPaid)}'),
+                  '${summary.transactionCount} payments · Amount sent ${money(summary.principal)}'),
               trailing: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 crossAxisAlignment: CrossAxisAlignment.end,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text('Fees', style: Theme.of(context).textTheme.labelSmall),
+                  Text('Transaction fees',
+                      style: Theme.of(context).textTheme.labelSmall),
                   Text(money(summary.fees),
                       style: const TextStyle(
                           color: Color(0xFF8F2638),
@@ -1821,6 +2748,20 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           ),
         ),
         const Divider(height: 28),
+        Text('Tracking', style: Theme.of(context).textTheme.titleLarge),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          value: trackingEnabled,
+          onChanged: busy || updatingTracking ? null : _setTrackingEnabled,
+          title: const Text('M-Pesa message tracking'),
+          subtitle: Text(trackingEnabled
+              ? 'Matching SMS update your transactions and wallet balances.'
+              : 'Paused. SMS are not processed and balances stay unchanged until tracking resumes.'),
+          secondary: Icon(trackingEnabled
+              ? Icons.track_changes_rounded
+              : Icons.pause_circle_outline_rounded),
+        ),
+        const Divider(height: 28),
         Text('Notifications', style: Theme.of(context).textTheme.titleLarge),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
@@ -1832,10 +2773,49 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
               : 'Alerts are off or missing Android permission.'),
         ),
         const Divider(height: 28),
+        Text('Spending types', style: Theme.of(context).textTheme.titleLarge),
+        _expenseCategorySettings(),
+        const Divider(height: 28),
         Text('Spending safety', style: Theme.of(context).textTheme.titleLarge),
         _dailyLimitSettings(),
         const Divider(height: 28),
         Text('Data and sync', style: Theme.of(context).textTheme.titleLarge),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.delete_sweep_outlined),
+          title: const Text('Deleted transactions'),
+          subtitle: const Text('Review deleted entries and restore them.'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => Navigator.of(context).push<void>(
+            MaterialPageRoute(
+              builder: (_) => DeletedTransactionsPage(
+                onRestored: () => refresh(syncInbox: false),
+              ),
+            ),
+          ),
+        ),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.manage_search_rounded),
+          title: const Text('Resync messages and rebuild balances'),
+          subtitle: Text(trackingEnabled
+              ? 'Rescan every M-Pesa SMS in the selected date range and recalculate the M-Pesa, M-Shwari, Pochi, and Fuliza balances.'
+              : 'Turn M-Pesa message tracking back on before rebuilding balances.'),
+          trailing: busy
+              ? const SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.chevron_right),
+          onTap: busy || !trackingEnabled
+              ? null
+              : () => refresh(
+                    request: !connected,
+                    syncInbox: true,
+                    fullResync: true,
+                  ),
+        ),
         ListTile(
           contentPadding: EdgeInsets.zero,
           leading: const Icon(Icons.date_range),
@@ -1844,24 +2824,12 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           trailing: const Icon(Icons.chevron_right),
           onTap: _pickRange,
         ),
-        if (!connected)
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: const Icon(Icons.sms_outlined),
-            title: const Text('Sync SMS receipts'),
-            subtitle:
-                const Text('Read your existing M-Pesa history on this device.'),
-            trailing: IconButton(
-                onPressed:
-                    busy ? null : () => refresh(request: true, syncInbox: true),
-                icon: const Icon(Icons.chevron_right)),
-          ),
         const Divider(height: 28),
         Text('About', style: Theme.of(context).textTheme.titleLarge),
         ListTile(
           contentPadding: EdgeInsets.zero,
           leading: const Icon(Icons.info_outline),
-          title: const Text('About PesaTrack'),
+          title: const Text('About M-Pesa Tracker'),
           subtitle: const Text('Privacy, app information, and limits'),
           trailing: const Icon(Icons.chevron_right),
           onTap: _showAbout,
@@ -1874,18 +2842,26 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final now = DateTime.now();
     return Scaffold(
-      appBar: AppBar(title: const Text('PesaTrack'), actions: [
-        IconButton(
-            onPressed: busy ? null : () => refresh(syncInbox: true),
-            icon: const Icon(Icons.refresh),
-            tooltip: 'Sync M-Pesa receipts'),
-      ]),
+      appBar: AppBar(
+        title: const Text('M-Pesa Tracker'),
+        actions: selectedTab == 0 || selectedTab == 2
+            ? null
+            : [
+                IconButton(
+                  onPressed: busy || !trackingEnabled
+                      ? null
+                      : () => refresh(syncInbox: true),
+                  icon: const Icon(Icons.sync_rounded),
+                  tooltip: 'Refresh latest M-Pesa messages',
+                ),
+              ],
+      ),
       body: selectedTab == 0
           ? _dashboard(context, now)
           : selectedTab == 1
               ? _transfers()
               : selectedTab == 2
-                  ? _fees()
+                  ? _insights(now)
                   : selectedTab == 3
                       ? _transactions()
                       : _settings(context),
@@ -1902,9 +2878,9 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
               selectedIcon: Icon(Icons.swap_horiz),
               label: 'Transfers'),
           NavigationDestination(
-              icon: Icon(Icons.receipt_outlined),
-              selectedIcon: Icon(Icons.receipt),
-              label: 'Fees'),
+              icon: Icon(Icons.analytics_outlined),
+              selectedIcon: Icon(Icons.analytics_rounded),
+              label: 'Analytics'),
           NavigationDestination(
               icon: Icon(Icons.list_alt_outlined),
               selectedIcon: Icon(Icons.list_alt),
@@ -1919,6 +2895,217 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   }
 }
 
+class DeletedTransactionsPage extends StatefulWidget {
+  const DeletedTransactionsPage({required this.onRestored, super.key});
+
+  final VoidCallback onRestored;
+
+  @override
+  State<DeletedTransactionsPage> createState() =>
+      _DeletedTransactionsPageState();
+}
+
+class _DeletedTransactionsPageState extends State<DeletedTransactionsPage> {
+  List<Map> _deletedRows = [];
+  bool _loading = true;
+  String? _error;
+  String? _restoringId;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadDeleted();
+  }
+
+  Future<void> _loadDeleted() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final receipts =
+          await platform.invokeListMethod<dynamic>('deletedReceipts');
+      if (!mounted) return;
+      setState(() {
+        _deletedRows = receipts?.whereType<Map>().toList() ?? [];
+        _loading = false;
+      });
+    } on PlatformException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _error = error.message ?? 'Could not load deleted transactions.';
+        _loading = false;
+      });
+    }
+  }
+
+  String _money(int amount) {
+    final whole = (amount.abs() ~/ 100)
+        .toString()
+        .replaceAllMapped(RegExp(r'\B(?=(\d{3})+(?!\d))'), (_) => ',');
+    return 'KSh $whole.${(amount.abs() % 100).toString().padLeft(2, '0')}';
+  }
+
+  String _title(Map row) {
+    final kind = row['kind'] as String? ?? 'M-Pesa transaction';
+    final party = (row['party'] as String?)?.trim();
+    return switch (kind) {
+      'Payment' => party == null || party.isEmpty ? 'M-Pesa payment' : party,
+      'Received' => party == null || party.isEmpty
+          ? 'M-Pesa received'
+          : 'Received from $party',
+      'Reversal' => row['reversalDirection'] == 'credit'
+          ? 'Reversal credited to M-Pesa'
+          : 'Reversal debited from M-Pesa',
+      'Account transfer' =>
+        'Account transfer · ${row['transferDirection'] ?? ''}',
+      'Fuliza repayment' => 'Fuliza repayment',
+      'Fuliza' => 'Fuliza used',
+      _ => kind,
+    };
+  }
+
+  int? _signedAmount(Map row) {
+    final amount = row['amount'] as int? ?? 0;
+    final fees = (row['fee'] as int? ?? 0) + (row['accessFee'] as int? ?? 0);
+    switch (row['kind']) {
+      case 'Payment':
+        return -(amount + fees);
+      case 'Fuliza':
+      case 'Fuliza repayment':
+        return -(amount + (row['accessFee'] as int? ?? 0));
+      case 'Reversal':
+        return row['reversalDirection'] == 'credit'
+            ? amount + fees
+            : -(amount + fees);
+      case 'Received':
+        return amount;
+      default:
+        return null;
+    }
+  }
+
+  Future<void> _restore(Map row) async {
+    final receiptId = row['receiptId'] as String? ?? row['code'] as String?;
+    if (receiptId == null) return;
+    setState(() => _restoringId = receiptId);
+    try {
+      final restored = await platform
+              .invokeMethod<bool>('restoreReceipt', {'receiptId': receiptId}) ??
+          false;
+      if (!mounted) return;
+      if (restored) {
+        setState(() {
+          _deletedRows.removeWhere((item) => item['receiptId'] == receiptId);
+          _restoringId = null;
+        });
+        widget.onRestored();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+                'Transaction restored. The next balance rebuild will include it.'),
+          ),
+        );
+      } else {
+        setState(() => _restoringId = null);
+      }
+    } on PlatformException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _restoringId = null;
+        _error = error.message ?? 'Could not restore this transaction.';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(
+          title: const Text('Deleted transactions'),
+          actions: [
+            IconButton(
+              tooltip: 'Refresh deleted transactions',
+              onPressed: _loading ? null : _loadDeleted,
+              icon: const Icon(Icons.refresh_rounded),
+            ),
+          ],
+        ),
+        body: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : _error != null
+                ? Center(child: Text(_error!))
+                : _deletedRows.isEmpty
+                    ? const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Text('No deleted transactions to restore.'),
+                        ),
+                      )
+                    : ListView.separated(
+                        padding: const EdgeInsets.all(16),
+                        itemCount: _deletedRows.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 4),
+                        itemBuilder: (context, index) {
+                          final row = _deletedRows[index];
+                          final id = row['receiptId'] as String? ??
+                              row['code'] as String? ??
+                              '';
+                          final timestamp = row['date'] as int?;
+                          final date = timestamp == null
+                              ? ''
+                              : MaterialLocalizations.of(context)
+                                  .formatMediumDate(
+                                  DateTime.fromMillisecondsSinceEpoch(
+                                      timestamp),
+                                );
+                          final amount = _signedAmount(row);
+                          final restoring = _restoringId == id;
+                          return Card(
+                            elevation: 0,
+                            child: ListTile(
+                              title: Text(_title(row)),
+                              subtitle: Text(
+                                [row['code'], date]
+                                    .whereType<String>()
+                                    .where((value) => value.isNotEmpty)
+                                    .join(' · '),
+                              ),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (amount != null)
+                                    Text(
+                                      _money(amount.abs()),
+                                      style: TextStyle(
+                                        color: amount < 0
+                                            ? const Color(0xFF8F2638)
+                                            : const Color(0xFF147D5A),
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  const SizedBox(width: 4),
+                                  IconButton(
+                                    tooltip: 'Restore transaction',
+                                    onPressed: restoring || _restoringId != null
+                                        ? null
+                                        : () => _restore(row),
+                                    icon: restoring
+                                        ? const SizedBox.square(
+                                            dimension: 20,
+                                            child: CircularProgressIndicator(
+                                                strokeWidth: 2),
+                                          )
+                                        : const Icon(Icons.restore_rounded),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+      );
+}
+
 class _PartySummary {
   _PartySummary(this.name);
 
@@ -1926,8 +3113,6 @@ class _PartySummary {
   int transactionCount = 0;
   int principal = 0;
   int fees = 0;
-
-  int get totalPaid => principal + fees;
 }
 
 class _DailyTotals {

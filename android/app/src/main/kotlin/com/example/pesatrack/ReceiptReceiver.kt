@@ -14,12 +14,15 @@ import java.util.Locale
 class ReceiptReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
+        if (!ReceiptStore.trackingEnabled(context)) return
         val parts = Telephony.Sms.Intents.getMessagesFromIntent(intent)
         if (parts.isEmpty()) return
         val receipt = Receipts.parse(parts.joinToString("") { it.messageBody.orEmpty() }, parts.first().timestampMillis) ?: return
         if (!ReceiptStore.isInSyncRange(context, receipt["date"] as Long)) return
         val saved = ReceiptStore.save(context, receipt)
+        if (saved["deleted"] == true) return
         MainActivity.changed?.invoke()
+        TrackerStatusNotification.update(context)
         if (!ReceiptStore.notificationsEnabled(context)) return
         if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
         val manager = context.getSystemService(NotificationManager::class.java)
@@ -41,8 +44,21 @@ class ReceiptReceiver : BroadcastReceiver() {
         val message = when (saved["kind"]) {
             "Payment" -> if (saved["paidByFuliza"] == true) {
                 "Paid by Fuliza: ${money(saved["amount"])}"
+            } else if (saved["account"] == "Pochi") {
+                "Pochi payment: ${money(saved["amount"])}"
             } else "Payment: ${money(saved["amount"])}"
-            "Reversal" -> "Reversal: ${money(saved["amount"])} deducted"
+            "Received" -> if (saved["account"] == "Pochi") {
+                "Received in Pochi: ${money(saved["amount"])}"
+            } else "Received: ${money(saved["amount"])}"
+            "Account transfer" ->
+                "${saved["transferDirection"]}: ${money(saved["amount"])}"
+            "Fuliza repayment" ->
+                "Fuliza repaid: ${money(saved["amount"])}"
+            "Reversal" -> if (saved["reversalDirection"] == "credit") {
+                "Reversal: ${money(saved["amount"])} credited"
+            } else {
+                "Reversal: ${money(saved["amount"])} debited"
+            }
             "Fuliza" -> if (saved.containsKey("debt")) "Fuliza outstanding: " + money(saved["debt"]) else "Fuliza used: " + money(saved["amount"])
             "Balance update" -> "Balance updated"
             else -> saved["kind"].toString() + ": " + money(saved["amount"])
