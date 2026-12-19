@@ -568,7 +568,7 @@ object ReceiptStore {
         return expenseCategories(context)
     }
 
-    private fun partyExpenseCategories(context: Context): Map<String, String> {
+    fun partyExpenseCategories(context: Context): Map<String, String> {
         val settings = context.getSharedPreferences(settingsName, Context.MODE_PRIVATE)
         val json = runCatching {
             JSONObject(settings.getString("partyExpenseCategories", "{}") ?: "{}")
@@ -580,6 +580,19 @@ object ReceiptStore {
                 json.optString(key).takeIf { it.isNotEmpty() }?.let { put(key, it) }
             }
         }
+    }
+
+    fun hasExpenseCategory(context: Context, party: String): Boolean {
+        val key = party.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        if (partyExpenseCategories(context).containsKey(key)) return true
+        val words = listOf(
+            "food", "hotel", "restaurant", "cafe", "eatery", "kitchen", "pizza", "chicken", "butchery", "grocery", "groceries", "supermarket",
+            "transport", "logistics", "travel", "taxi", "uber", "bolt", "matatu", "bus", "fuel", "petrol", "airline", "express", "courier",
+            "rent", "landlord", "housing", "apartment", "property", "bet", "betika", "sportybet", "odibets", "sportpesa", "casino", "netflix", "showmax", "cinema", "leisure", "entertainment", "gaming",
+            "pharmacy", "chemist", "hospital", "clinic", "medical", "health", "medicine", "water", "electricity", "power", "kplc", "internet", "airtime", "safaricom", "utility",
+            "school", "college", "university", "tuition", "education", "shop", "store", "mall", "market",
+        )
+        return words.any { Regex("\\b${Regex.escape(it)}\\b").containsMatchIn(key) }
     }
 
     fun setPartyExpenseCategory(

@@ -37,6 +37,20 @@ class ReceiptReceiver : BroadcastReceiver() {
             val builder = if (Build.VERSION.SDK_INT >= 26) {
                 Notification.Builder(context, "receipts")
             } else Notification.Builder(context)
+            val party = (saved["party"] as? String)?.trim()
+            if (saved["kind"] == "Payment" && !party.isNullOrEmpty() &&
+                !ReceiptStore.hasExpenseCategory(context, party)
+            ) {
+                val labelIntent = Intent(context, CategoryActivity::class.java)
+                    .setData(android.net.Uri.parse("pesatrack://category/${saved["code"]}"))
+                    .putExtra("party", party)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val label = PendingIntent.getActivity(
+                    context, 0, labelIntent,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+                builder.addAction(android.R.drawable.ic_menu_edit, "Label category", label)
+            }
             manager.notify(tag, id, builder.setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentTitle(title).setContentText(text).setContentIntent(open).setAutoCancel(true)
                 .setVisibility(Notification.VISIBILITY_PRIVATE).setOnlyAlertOnce(true).build())

@@ -12,6 +12,7 @@
                 <action android:name="com.example.pesatrack.UPDATE_DAILY_STATUS" />
             </intent-filter>
         </receiver>
+        <activity android:name=".CategoryActivity" android:exported="false" android:theme="@android:style/Theme.Material.Light.Dialog.Alert" />
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop" android:theme="@style/LaunchTheme" android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode" android:hardwareAccelerated="true" android:windowSoftInputMode="adjustResize">
             <meta-data android:name="io.flutter.embedding.android.NormalTheme" android:resource="@style/NormalTheme" />
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>

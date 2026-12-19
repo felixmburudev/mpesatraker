@@ -545,7 +545,10 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _refreshRangeAndSync();
+    if (state == AppLifecycleState.resumed) {
+      _loadExpenseCategories();
+      _refreshRangeAndSync();
+    }
   }
 
   void _scheduleMidnightRefresh() {
