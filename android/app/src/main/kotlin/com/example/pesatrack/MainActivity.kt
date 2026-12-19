@@ -60,6 +60,13 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "expenseCategoryData" -> result.success(ReceiptStore.expenseCategoryData(this))
+                "changeExpenseCategory" -> {
+                    val old = call.argument<String>("old")
+                    val replacement = call.argument<String>("replacement")
+                    if (old == null || !ReceiptStore.changeExpenseCategory(this, old, replacement)) {
+                        result.error("invalid_category", "Choose a unique name up to 32 characters.", null)
+                    } else result.success(true)
+                }
                 "addExpenseCategory" -> {
                     val name = call.argument<String>("name")
                     val categories = name?.let { ReceiptStore.addExpenseCategory(this, it) }

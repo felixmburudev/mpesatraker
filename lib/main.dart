@@ -15,6 +15,7 @@ const _defaultExpenseCategories = [
   'Health & medication',
   'Education',
   'Other',
+  'Friends to repay',
 ];
 
 void main() => runApp(const PesaTrackApp());
@@ -452,14 +453,12 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   bool _savingLimit = false;
   int? _dailyLimit;
   List<String> _expenseCategories = _defaultExpenseCategories;
+  String _friendCategory = 'Friends to repay';
+  bool _savingCategory = false;
   Map<String, String> _partyExpenseCategories = {};
-  String? _categoryError;
   final TextEditingController _transactionSearchController =
       TextEditingController();
   final TextEditingController _feeSearchController = TextEditingController();
-  final TextEditingController _dailyLimitController = TextEditingController();
-  final TextEditingController _expenseCategoryController =
-      TextEditingController();
   DateTime? rangeStart;
   DateTime? rangeEnd;
   String? error;
@@ -596,8 +595,6 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     _midnightTimer?.cancel();
     _transactionSearchController.dispose();
     _feeSearchController.dispose();
-    _dailyLimitController.dispose();
-    _expenseCategoryController.dispose();
     platform.setMethodCallHandler(null);
     super.dispose();
   }
@@ -712,7 +709,6 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() {
         _dailyLimit = limit;
-        _dailyLimitController.text = limit == null ? '' : _limitInput(limit);
       });
     } on PlatformException {
       // Daily limit settings remain unavailable only if native storage fails.
@@ -732,9 +728,11 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
               (key, value) => MapEntry(key.toString(), value.toString()))
           : <String, String>{};
       setState(() {
-        if (categories != null && categories.isNotEmpty) {
+        if (categories != null) {
           _expenseCategories = categories;
         }
+        _friendCategory =
+            data['friendCategory'] as String? ?? 'Friends to repay';
         _partyExpenseCategories = assignments;
       });
     } on PlatformException {
@@ -837,8 +835,9 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     if (row['kind'] != 'Payment') return null;
     final party = (row['party'] as String?)?.trim();
     if (party == null || party.isEmpty) return null;
-    return _partyExpenseCategories[_partyCategoryKey(party)] ??
+    final category = _partyExpenseCategories[_partyCategoryKey(party)] ??
         _suggestExpenseCategory(party);
+    return _expenseCategories.contains(category) ? category : null;
   }
 
   Future<void> _setPartyExpenseCategory(
@@ -859,6 +858,9 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           _partyExpenseCategories[key] = category;
         }
       });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Spending type saved')),
+      );
     } on PlatformException catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -868,28 +870,112 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _addExpenseCategory() async {
-    final name = _expenseCategoryController.text.trim();
-    if (name.isEmpty || name.length > 32) {
-      setState(() => _categoryError = 'Enter a name up to 32 characters.');
-      return;
-    }
+  Future<void> _categoryOperation(
+      String message, Future<void> Function() operation) async {
+    if (_savingCategory) return;
+    setState(() => _savingCategory = true);
+    final navigator = Navigator.of(context, rootNavigator: true);
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const PopScope(
+        canPop: false,
+        child: AlertDialog(
+            content: Row(children: [
+          CircularProgressIndicator(),
+          SizedBox(width: 18),
+          Expanded(child: Text('Saving changes…')),
+        ])),
+      ),
+    );
     try {
-      final categories = await platform.invokeListMethod<String>(
-        'addExpenseCategory',
-        {'name': name},
-      );
+      await Future.wait([
+        operation(),
+        Future<void>.delayed(const Duration(milliseconds: 400))
+      ]);
+      await _loadExpenseCategories();
       if (!mounted) return;
-      setState(() {
-        if (categories != null) _expenseCategories = categories;
-        _expenseCategoryController.clear();
-        _categoryError = null;
-      });
+      navigator.pop();
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
     } on PlatformException catch (e) {
-      if (mounted) {
-        setState(() => _categoryError = e.message ?? 'Could not add type.');
-      }
+      if (!mounted) return;
+      navigator.pop();
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.message ?? 'Could not save changes.')));
+    } finally {
+      if (mounted) setState(() => _savingCategory = false);
     }
+  }
+
+  Future<void> _editCategory([String? old]) async {
+    final controller = TextEditingController(text: old ?? '');
+    final name = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(old == null ? 'Add spending type' : 'Edit spending type'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLength: 32,
+          textCapitalization: TextCapitalization.sentences,
+          decoration: const InputDecoration(
+              labelText: 'Category name', border: OutlineInputBorder()),
+          onSubmitted: (value) {
+            if (value.trim().isNotEmpty)
+              Navigator.pop(dialogContext, value.trim());
+          },
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () {
+                final value = controller.text.trim();
+                if (value.isNotEmpty) Navigator.pop(dialogContext, value);
+              },
+              child: const Text('Save')),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (name == null || !mounted || name == old) return;
+    await _categoryOperation(
+        old == null ? 'Spending type added' : 'Spending type updated',
+        () async {
+      if (old == null) {
+        await platform
+            .invokeListMethod<String>('addExpenseCategory', {'name': name});
+      } else {
+        await platform.invokeMethod<bool>(
+            'changeExpenseCategory', {'old': old, 'replacement': name});
+      }
+    });
+  }
+
+  Future<void> _deleteCategory(String category) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Delete spending type?'),
+        content: Text(
+            'Assignments to $category will be cleared. Transactions will be kept.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Delete')),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _categoryOperation('Spending type deleted', () async {
+      await platform
+          .invokeMethod<bool>('changeExpenseCategory', {'old': category});
+    });
   }
 
   Future<void> _deleteTransaction(Map row) async {
@@ -960,55 +1046,34 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
 
   Widget _expenseCategorySettings() => Card(
         elevation: 0,
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Add your own spending type. A type you choose for a payee is reused for transactions with the same name.',
+        child: Column(children: [
+          for (final category in _expenseCategories)
+            ListTile(
+              title: Text(category),
+              subtitle: category == _friendCategory
+                  ? const Text('Tracks money to be returned')
+                  : null,
+              trailing: PopupMenuButton<String>(
+                enabled: !_savingCategory,
+                onSelected: (action) {
+                  if (action == 'edit') _editCategory(category);
+                  if (action == 'delete') _deleteCategory(category);
+                },
+                itemBuilder: (_) => const [
+                  PopupMenuItem(value: 'edit', child: Text('Edit')),
+                  PopupMenuItem(value: 'delete', child: Text('Delete')),
+                ],
               ),
-              const SizedBox(height: 12),
-              Row(children: [
-                Expanded(
-                  child: TextField(
-                    controller: _expenseCategoryController,
-                    maxLength: 32,
-                    textCapitalization: TextCapitalization.sentences,
-                    onSubmitted: (_) => _addExpenseCategory(),
-                    decoration: const InputDecoration(
-                      labelText: 'New spending type',
-                      border: OutlineInputBorder(),
-                      counterText: '',
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                IconButton.filledTonal(
-                  tooltip: 'Add spending type',
-                  onPressed: _addExpenseCategory,
-                  icon: const Icon(Icons.add),
-                ),
-              ]),
-              if (_categoryError != null)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Text(
-                    _categoryError!,
-                    style:
-                        TextStyle(color: Theme.of(context).colorScheme.error),
-                  ),
-                ),
-              Wrap(
-                spacing: 8,
-                runSpacing: 4,
-                children: _expenseCategories
-                    .map((category) => Chip(label: Text(category)))
-                    .toList(),
-              ),
-            ],
+            ),
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: FilledButton.tonalIcon(
+              onPressed: _savingCategory ? null : () => _editCategory(),
+              icon: const Icon(Icons.add),
+              label: const Text('Add spending type'),
+            ),
           ),
-        ),
+        ]),
       );
 
   String _limitInput(int cents) =>
@@ -1026,40 +1091,68 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     return cents > 0 ? cents : null;
   }
 
-  Future<void> _saveDailyLimit() async {
-    final limit = _parseLimit(_dailyLimitController.text);
-    if (limit == null) {
-      setState(() => error = 'Enter a daily limit greater than KSh 0.00.');
-      return;
-    }
-    setState(() {
-      _savingLimit = true;
-      error = null;
-    });
-    try {
-      await platform.invokeMethod<bool>('setDailyLimit', {'limit': limit});
-      if (mounted) setState(() => _dailyLimit = limit);
-    } on PlatformException catch (e) {
-      if (mounted)
-        setState(() => error = e.message ?? 'Could not save the limit.');
-    } finally {
-      if (mounted) setState(() => _savingLimit = false);
-    }
+  Future<void> _editDailyLimit() async {
+    final controller = TextEditingController(
+        text: _dailyLimit == null ? '' : _limitInput(_dailyLimit!));
+    String? validation;
+    final limit = await showDialog<int>(
+      context: context,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+            builder: (context, update) => AlertDialog(
+                  title: const Text('Daily spending limit'),
+                  content: TextField(
+                    controller: controller,
+                    autofocus: true,
+                    keyboardType:
+                        const TextInputType.numberWithOptions(decimal: true),
+                    decoration: InputDecoration(
+                      prefixText: 'KSh ',
+                      labelText: 'Daily limit',
+                      border: const OutlineInputBorder(),
+                      errorText: validation,
+                    ),
+                  ),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(dialogContext),
+                        child: const Text('Cancel')),
+                    FilledButton(
+                        onPressed: () {
+                          final value = _parseLimit(controller.text);
+                          if (value == null) {
+                            update(() => validation =
+                                'Enter an amount greater than zero.');
+                          } else {
+                            Navigator.pop(dialogContext, value);
+                          }
+                        },
+                        child: const Text('Save limit')),
+                  ],
+                ));
+      },
+    );
+    controller.dispose();
+    if (limit != null && mounted) await _saveLimitValue(limit);
   }
 
-  Future<void> _clearDailyLimit() async {
+  Future<void> _saveLimitValue(int limit) async {
     setState(() => _savingLimit = true);
     try {
-      await platform.invokeMethod<bool>('setDailyLimit', {'limit': 0});
-      if (mounted) {
-        setState(() {
-          _dailyLimit = null;
-          _dailyLimitController.clear();
-        });
-      }
+      await Future.wait([
+        platform.invokeMethod<bool>('setDailyLimit', {'limit': limit}),
+        Future<void>.delayed(const Duration(milliseconds: 400)),
+      ]);
+      if (!mounted) return;
+      setState(() => _dailyLimit = limit == 0 ? null : limit);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(limit == 0 ? 'Daily limit removed' : 'Daily limit saved'),
+      ));
     } on PlatformException catch (e) {
       if (mounted)
-        setState(() => error = e.message ?? 'Could not clear the limit.');
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.message ?? 'Could not save limit.')),
+        );
     } finally {
       if (mounted) setState(() => _savingLimit = false);
     }
@@ -1067,46 +1160,28 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
 
   Widget _dailyLimitSettings() => Card(
         elevation: 0,
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Daily spending limit',
-                  style: Theme.of(context).textTheme.titleMedium),
-              const SizedBox(height: 4),
-              const Text(
-                'With notifications enabled, M-Pesa Tracker warns when tracked spending reaches this amount. It cannot block M-Pesa payments.',
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: _dailyLimitController,
-                keyboardType:
-                    const TextInputType.numberWithOptions(decimal: true),
-                decoration: const InputDecoration(
-                  prefixText: 'KSh ',
-                  labelText: 'Maximum daily spend',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                children: [
-                  FilledButton(
-                    onPressed: _savingLimit ? null : _saveDailyLimit,
-                    child: Text(_savingLimit ? 'Saving…' : 'Save limit'),
-                  ),
-                  if (_dailyLimit != null)
-                    TextButton(
-                      onPressed: _savingLimit ? null : _clearDailyLimit,
-                      child: const Text('Remove'),
-                    ),
-                ],
-              ),
-            ],
+        child: Column(children: [
+          ListTile(
+            leading: const Icon(Icons.speed_rounded),
+            title: const Text('Daily spending limit'),
+            subtitle: Text(
+                _dailyLimit == null ? 'No limit set' : money(_dailyLimit!)),
+            trailing: _savingLimit
+                ? const SizedBox.square(
+                    dimension: 22, child: CircularProgressIndicator())
+                : const Icon(Icons.edit_outlined),
+            onTap: _savingLimit ? null : _editDailyLimit,
           ),
-        ),
+          if (_dailyLimit != null)
+            TextButton(
+                onPressed: _savingLimit ? null : () => _saveLimitValue(0),
+                child: const Text('Remove limit')),
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 0, 16, 12),
+            child: Text(
+                'Get a warning when your daily spending reaches this amount.'),
+          ),
+        ]),
       );
 
   void _showAbout() => showAboutDialog(
@@ -1285,18 +1360,52 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       final normalized = DateTime(day.year, day.month, day.day);
       values[normalized] = _DailyTotals(normalized);
     }
+    final repayments = _friendBalances().repayments;
     for (final row in rows) {
       final date = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
       if (!_inRange(date) || date.isAfter(DateTime.now())) continue;
       final day = DateTime(date.year, date.month, date.day);
       final totals = values[day];
       if (totals == null) continue;
-      if (row['kind'] == 'Received') totals.received += row['amount'] as int;
+      if (row['kind'] == 'Received') {
+        totals.received += (row['amount'] as int) -
+            (repayments[row['receiptId'] ?? row['code']] ?? 0);
+      }
       if (row['kind'] == 'Payment' || row['kind'] == 'Fuliza') {
         totals.spent += _rowSpending(row);
       }
     }
     return values.values.toList();
+  }
+
+  ({int outstanding, Map<Object?, int> repayments}) _friendBalances() {
+    final owed = <String, int>{};
+    final repayments = <Object?, int>{};
+    if (_friendCategory.isEmpty)
+      return (outstanding: 0, repayments: repayments);
+    final chronological = List<Map>.from(rows)
+      ..sort((a, b) => (a['date'] as int).compareTo(b['date'] as int));
+    for (final row in chronological) {
+      final party = (row['party'] as String?)?.trim();
+      if (party == null ||
+          party.isEmpty ||
+          (row['date'] as int) > DateTime.now().millisecondsSinceEpoch)
+        continue;
+      final key = _partyCategoryKey(party);
+      final amount = row['amount'] as int? ?? 0;
+      if (row['kind'] == 'Payment' &&
+          _expenseCategory(row) == _friendCategory) {
+        owed[key] = (owed[key] ?? 0) + amount;
+      } else if (row['kind'] == 'Received' && (owed[key] ?? 0) > 0) {
+        final settled = math.min(amount, owed[key]!).toInt();
+        owed[key] = owed[key]! - settled;
+        repayments[row['receiptId'] ?? row['code']] = settled;
+      }
+    }
+    return (
+      outstanding: owed.values.fold<int>(0, (sum, value) => sum + value),
+      repayments: repayments
+    );
   }
 
   List<MapEntry<String, int>> _expenseCategoryTotals() {
@@ -1785,6 +1894,7 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   }
 
   Widget _dashboard(BuildContext context, DateTime now) {
+    final friends = _friendBalances();
     final today = DateTime(now.year, now.month, now.day);
     final yesterday = today.subtract(const Duration(days: 1));
     final repayments = _debtLedger().repayments;
@@ -1819,12 +1929,15 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       final day = DateTime(date.year, date.month, date.day);
       final inSelectedRange = _inRange(date);
       if (row['kind'] == 'Received' && inSelectedRange) {
-        rangeIncome += row['amount'] as int;
+        rangeIncome += (row['amount'] as int) -
+            (friends.repayments[row['receiptId'] ?? row['code']] ?? 0);
         incomeCount++;
       }
       if (row['kind'] == 'Received') {
-        if (day == today) todayReceived += row['amount'] as int;
-        if (day == yesterday) yesterdayReceived += row['amount'] as int;
+        final income = (row['amount'] as int) -
+            (friends.repayments[row['receiptId'] ?? row['code']] ?? 0);
+        if (day == today) todayReceived += income;
+        if (day == yesterday) yesterdayReceived += income;
       }
       if (row['kind'] == 'Payment' || row['kind'] == 'Fuliza') {
         final total = _rowSpending(row);
@@ -1956,6 +2069,19 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
                 color: maroon,
                 icon: Icons.payments_outlined),
           ]),
+          if (friends.outstanding > 0)
+            Card(
+              elevation: 0,
+              child: ListTile(
+                dense: true,
+                leading: const Icon(Icons.people_outline_rounded),
+                title: const Text('Friends to repay'),
+                subtitle: const Text('Outstanding from tracked payments'),
+                trailing: Text(
+                    _balancesHidden ? '••••••' : money(friends.outstanding),
+                    style: const TextStyle(fontWeight: FontWeight.w700)),
+              ),
+            ),
           _dailyLimitCard(todaySpent),
           if (rangeIncome > 0)
             Padding(

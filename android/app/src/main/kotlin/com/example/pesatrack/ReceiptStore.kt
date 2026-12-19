@@ -19,6 +19,7 @@ object ReceiptStore {
         "Health & medication",
         "Education",
         "Other",
+        "Friends to repay",
     )
 
     fun save(context: Context, receipt: Map<String, Any>): Map<String, Any> {
@@ -539,10 +540,17 @@ object ReceiptStore {
     fun expenseCategoryData(context: Context): Map<String, Any> = mapOf(
         "categories" to expenseCategories(context),
         "assignments" to partyExpenseCategories(context),
+        "friendCategory" to (context.getSharedPreferences(settingsName, Context.MODE_PRIVATE)
+            .getString("friendCategoryName", "Friends to repay") ?: ""),
     )
 
     fun expenseCategories(context: Context): List<String> {
         val settings = context.getSharedPreferences(settingsName, Context.MODE_PRIVATE)
+        val saved = settings.getString("expenseCategories", null)
+        if (saved != null) return runCatching {
+            val array = JSONArray(saved)
+            (0 until array.length()).map { array.getString(it) }
+        }.getOrDefault(defaultExpenseCategories)
         val custom = runCatching {
             val array = JSONArray(settings.getString("customExpenseCategories", "[]") ?: "[]")
             (0 until array.length()).mapNotNull { index ->
@@ -559,13 +567,36 @@ object ReceiptStore {
         val settings = context.getSharedPreferences(settingsName, Context.MODE_PRIVATE)
         val categories = expenseCategories(context)
         if (categories.any { it.equals(category, ignoreCase = true) }) return categories
-        val custom = categories.filterNot { existing ->
-            defaultExpenseCategories.any { it.equals(existing, ignoreCase = true) }
-        } + category
+        val custom = categories + category
         val json = JSONArray()
         custom.forEach(json::put)
-        settings.edit().putString("customExpenseCategories", json.toString()).apply()
+        settings.edit().putString("expenseCategories", json.toString()).apply()
         return expenseCategories(context)
+    }
+
+    fun changeExpenseCategory(context: Context, old: String, replacement: String?): Boolean {
+        val categories = expenseCategories(context).toMutableList()
+        val index = categories.indexOf(old)
+        val next = replacement?.trim()
+        if (index < 0 || next != null && (next.isEmpty() || next.length > 32 ||
+                categories.any { it.equals(next, true) && it != old })) return false
+        if (next == null) categories.removeAt(index) else categories[index] = next
+        val assignments = partyExpenseCategories(context).toMutableMap()
+        for ((party, category) in assignments.toMap()) {
+            if (category == old) {
+                if (next == null) assignments.remove(party) else assignments[party] = next
+            }
+        }
+        val settings = context.getSharedPreferences(settingsName, Context.MODE_PRIVATE)
+        val edit = settings.edit()
+            .putString("expenseCategories", JSONArray(categories).toString())
+            .putString("partyExpenseCategories", JSONObject(assignments as Map<*, *>).toString())
+        val friendName = settings.getString("friendCategoryName", "Friends to repay")
+        if (old == friendName) {
+            edit.putString("friendCategoryName", next ?: "")
+        }
+        edit.apply()
+        return true
     }
 
     fun partyExpenseCategories(context: Context): Map<String, String> {
