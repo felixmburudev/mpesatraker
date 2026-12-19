@@ -17,11 +17,26 @@ class ReceiptReceiver : BroadcastReceiver() {
         if (!ReceiptStore.trackingEnabled(context)) return
         val parts = Telephony.Sms.Intents.getMessagesFromIntent(intent)
         if (parts.isEmpty()) return
-        val receipt = Receipts.parse(parts.joinToString("") { it.messageBody.orEmpty() }, parts.first().timestampMillis) ?: return
+        val body = parts.joinToString("") { it.messageBody.orEmpty() }
+        val timestamp = parts.first().timestampMillis
+        val pending = goAsync()
+        executor.execute {
+            try {
+                process(context.applicationContext, body, timestamp)
+            } catch (e: Exception) {
+                android.util.Log.e("ReceiptReceiver", "Could not process M-Pesa message", e)
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+
+    private fun process(context: Context, body: String, timestamp: Long) {
+        val receipt = Receipts.parse(body, timestamp) ?: return
         if (!ReceiptStore.isInSyncRange(context, receipt["date"] as Long)) return
         val saved = ReceiptStore.save(context, receipt)
         if (saved["deleted"] == true) return
-        MainActivity.changed?.invoke()
+        android.os.Handler(android.os.Looper.getMainLooper()).post { MainActivity.changed?.invoke() }
         TrackerStatusNotification.update(context)
         if (!ReceiptStore.notificationsEnabled(context)) return
         if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
@@ -103,5 +118,9 @@ class ReceiptReceiver : BroadcastReceiver() {
                 )
             }
         }
+    }
+
+    companion object {
+        private val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
     }
 }

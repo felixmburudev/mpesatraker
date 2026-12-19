@@ -12,6 +12,16 @@ class MainActivity : FlutterActivity() {
     companion object { var changed: (() -> Unit)? = null }
     private var pending: MethodChannel.Result? = null
     private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private fun onWorker(result: MethodChannel.Result, action: () -> Any?) {
+        worker.execute {
+            try {
+                val value = action()
+                runOnUiThread { result.success(value) }
+            } catch (e: Exception) {
+                runOnUiThread { result.error("storage", "Could not access local transactions.", null) }
+            }
+        }
+    }
     private fun granted(permission: String) = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -39,24 +49,31 @@ class MainActivity : FlutterActivity() {
                 }
                 "dailyLimit" -> result.success(ReceiptStore.dailyLimit(this))
                 "accountBalances" -> result.success(ReceiptStore.accountBalances(this))
+                "dailySummaries" -> {
+                    val start = call.argument<Number>("start")?.toLong()
+                    val end = call.argument<Number>("end")?.toLong()
+                    if (start == null || end == null || start > end) {
+                        result.error("range", "Invalid summary range.", null)
+                    } else onWorker(result) { ReceiptDatabase.get(this).dailySummaries(start, end) }
+                }
                 "deleteReceipt" -> {
                     val receiptId = call.argument<String>("receiptId")
                         ?: call.argument<String>("code")
                     if (receiptId == null) result.error("missing_receipt", "Transaction receipt is missing.", null)
-                    else {
+                    else onWorker(result) {
                         val deleted = ReceiptStore.deleteReceipt(this, receiptId)
                         TrackerStatusNotification.update(this)
-                        result.success(deleted)
+                        deleted
                     }
                 }
                 "restoreReceipt" -> {
                     val receiptId = call.argument<String>("receiptId")
                         ?: call.argument<String>("code")
                     if (receiptId == null) result.error("missing_receipt", "Transaction receipt is missing.", null)
-                    else {
+                    else onWorker(result) {
                         val restored = ReceiptStore.restoreReceipt(this, receiptId)
                         TrackerStatusNotification.update(this)
-                        result.success(restored)
+                        restored
                     }
                 }
                 "expenseCategoryData" -> result.success(ReceiptStore.expenseCategoryData(this))
@@ -99,20 +116,24 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
                 "syncRange" -> {
-                    ReceiptStore.trimToSavedRange(this)
-                    ReceiptStore.syncRange(this)?.let { (start, end) ->
-                        result.success(mapOf("start" to start, "end" to end))
-                    } ?: result.success(null)
+                    onWorker(result) {
+                        ReceiptStore.syncRange(this)?.let { (start, end) ->
+                            mapOf("start" to start, "end" to end)
+                        }
+                    }
                 }
                 "setSyncRange" -> {
                     val start = call.argument<Number>("start")?.toLong()
                     val end = call.argument<Number>("end")?.toLong()
                     val autoUpdate = call.argument<Boolean>("autoUpdate") ?: false
-                    if (start == null || end == null || !ReceiptStore.setSyncRange(this, start, end, autoUpdate)) {
+                    if (start == null || end == null || start > end) {
                         result.error("invalid_range", "Choose a valid receipt date range.", null)
                     } else {
-                        TrackerStatusNotification.update(this)
-                        result.success(true)
+                        onWorker(result) {
+                            val saved = ReceiptStore.setSyncRange(this, start, end, autoUpdate)
+                            TrackerStatusNotification.update(this)
+                            saved
+                        }
                     }
                 }
                 "setTheme" -> {
@@ -140,8 +161,8 @@ class MainActivity : FlutterActivity() {
                         else { pending = result; requestPermissions(missing.toTypedArray(), 7043) }
                     }
                 }
-                "savedReceipts" -> result.success(ReceiptStore.all(this))
-                "deletedReceipts" -> result.success(ReceiptStore.deleted(this))
+                "savedReceipts" -> onWorker(result) { ReceiptStore.all(this) }
+                "deletedReceipts" -> onWorker(result) { ReceiptStore.deleted(this) }
                 "connect" -> {
                     val permissions = mutableListOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS)
                     if (Build.VERSION.SDK_INT >= 33) permissions.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -156,7 +177,7 @@ class MainActivity : FlutterActivity() {
                 }
                 "readSms", "readLatestSms", "resyncSms" -> {
                     if (!ReceiptStore.trackingEnabled(this)) {
-                        result.success(ReceiptStore.all(this))
+                        onWorker(result) { ReceiptStore.all(this) }
                     } else if (ReceiptStore.syncRange(this) == null) {
                         result.error("range_required", "Select a receipt date range first.", null)
                     } else {
@@ -166,7 +187,8 @@ class MainActivity : FlutterActivity() {
                             try {
                                 syncInboxMessages(range.first, range.second, fullResync)
                                 TrackerStatusNotification.update(this)
-                                runOnUiThread { result.success(ReceiptStore.all(this)) }
+                                val receipts = ReceiptStore.all(this)
+                                runOnUiThread { result.success(receipts) }
                             } catch (e: Exception) {
                                 runOnUiThread {
                                     result.error("read", "Unable to read M-Pesa messages", null)
@@ -253,7 +275,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
-        TrackerStatusNotification.update(this)
+        worker.execute { TrackerStatusNotification.update(applicationContext) }
         updateSmsObserver()
     }
     override fun onPause() {

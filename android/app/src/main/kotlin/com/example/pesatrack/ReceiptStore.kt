@@ -7,7 +7,6 @@ import java.util.Calendar
 import java.util.Locale
 
 object ReceiptStore {
-    private const val preferencesName = "pesa_track_receipts"
     private const val settingsName = "pesa_track_settings"
     private val defaultExpenseCategories = listOf(
         "Food",
@@ -59,10 +58,11 @@ object ReceiptStore {
     fun all(context: Context): List<Map<String, Any>> {
         migrateLegacyDeletedMarkers(context)
         val store = preferences(context)
-        val receipts = store.all.values.mapNotNull { encoded ->
+        val entries = store.all
+        val receipts = entries.values.mapNotNull { encoded ->
             if (encoded !is String) return@mapNotNull null
             decode(encoded)
-        }.filterNot { isReceiptDeleted(store, it) }
+        }.filterNot { entries["${receiptStorageKey(it)}:deleted"] == true }
         val normalized = mutableListOf<Map<String, Any>>()
         val migration = preferences(context).edit()
         var migrated = false
@@ -92,10 +92,11 @@ object ReceiptStore {
     fun deleted(context: Context): List<Map<String, Any>> {
         migrateLegacyDeletedMarkers(context)
         val store = preferences(context)
-        return store.all.values.asSequence()
+        val entries = store.all
+        return entries.values.asSequence()
             .filterIsInstance<String>()
             .mapNotNull(::decode)
-            .filter { isReceiptDeleted(store, it) }
+            .filter { entries["${receiptStorageKey(it)}:deleted"] == true }
             .distinctBy { receiptStorageKey(it) }
             .sortedByDescending { it["date"] as Long }
             .toList()
@@ -220,7 +221,7 @@ object ReceiptStore {
         "${receipt["code"]}:${receipt["kind"]}"
 
     private fun isReceiptDeleted(
-        store: android.content.SharedPreferences,
+        store: ReceiptDatabase,
         receipt: Map<String, Any>,
     ): Boolean = store.getBoolean("${receiptStorageKey(receipt)}:deleted", false)
 
@@ -228,13 +229,19 @@ object ReceiptStore {
         receipt["debt"] is Long || receipt["kind"] == "Fuliza" ||
             receipt["kind"] == "Fuliza repayment"
 
+    @Synchronized
     private fun migrateLegacyDeletedMarkers(context: Context) {
+        val settings = context.getSharedPreferences(settingsName, Context.MODE_PRIVATE)
+        if (settings.getBoolean("deletedMarkersMigrated", false)) return
         val store = preferences(context)
         val legacyMarkers = store.all.filter { (key, value) ->
             key.endsWith(":deleted") && value == true &&
                 !key.removeSuffix(":deleted").contains(":")
         }
-        if (legacyMarkers.isEmpty()) return
+        if (legacyMarkers.isEmpty()) {
+            settings.edit().putBoolean("deletedMarkersMigrated", true).apply()
+            return
+        }
         val edit = store.edit()
         for ((marker, _) in legacyMarkers) {
             val code = marker.removeSuffix(":deleted")
@@ -249,6 +256,7 @@ object ReceiptStore {
             edit.putBoolean("$code:$kind:deleted", true).remove(marker)
         }
         edit.apply()
+        settings.edit().putBoolean("deletedMarkersMigrated", true).apply()
     }
 
     private fun applyReceiptBalanceDelta(
@@ -363,6 +371,7 @@ object ReceiptStore {
         for ((key, value) in store.all) {
             if (value !is String) continue
             val receipt = decode(value) ?: continue
+            if (isReceiptDeleted(store, receipt)) continue
             val date = receipt["date"] as? Long ?: continue
             if (date in start..end) edit.remove(key)
         }
@@ -648,25 +657,10 @@ object ReceiptStore {
     }
 
     fun dailySpending(context: Context, start: Long, end: Long): Long =
-        all(context).asSequence()
-            .filter { (it["date"] as Long) in start..end }
-            .sumOf { receipt ->
-                val amount = receipt["amount"] as? Long ?: 0L
-                val fee = receipt["fee"] as? Long ?: 0L
-                val accessFee = receipt["accessFee"] as? Long ?: 0L
-                when (receipt["kind"]) {
-                    "Payment" -> amount + fee + accessFee
-                    "Fuliza" -> amount + accessFee
-                    else -> 0L
-                }
-            }
+        ReceiptDatabase.get(context).dailySummaries(start, end).sumOf { it["spent"] ?: 0L }
 
     fun dailyReceived(context: Context, start: Long, end: Long): Long =
-        all(context).asSequence()
-            .filter {
-                it["kind"] == "Received" && (it["date"] as Long) in start..end
-            }
-            .sumOf { it["amount"] as? Long ?: 0L }
+        ReceiptDatabase.get(context).dailySummaries(start, end).sumOf { it["received"] ?: 0L }
 
     @Synchronized
     fun markDailyLimitAlert(context: Context, date: String, spending: Long): Boolean {
@@ -788,5 +782,5 @@ object ReceiptStore {
     }
 
     private fun preferences(context: Context) =
-        context.getSharedPreferences(preferencesName, Context.MODE_PRIVATE)
+        ReceiptDatabase.get(context)
 }

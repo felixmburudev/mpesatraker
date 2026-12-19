@@ -426,6 +426,7 @@ class DashboardPage extends StatefulWidget {
 class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   static const _transactionPageSize = 40;
   List<Map> rows = [];
+  Map<int, Map> _dailySummaries = {};
   int? _lastFulizaDebt;
   int? _lastMpesaBalance;
   int? _lastMpesaBalanceAt;
@@ -628,12 +629,21 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           : await platform.invokeListMethod<dynamic>('savedReceipts');
       final accountBalances =
           await platform.invokeMapMethod<String, dynamic>('accountBalances');
+      final summaries =
+          await platform.invokeListMethod<dynamic>('dailySummaries', {
+        'start': (rangeStart ?? DateTime.now()).millisecondsSinceEpoch,
+        'end': (rangeEnd ?? DateTime.now()).millisecondsSinceEpoch,
+      });
       if (mounted) {
         setState(() {
           connected = allowed;
           alerts = enabled;
           trackingEnabled = tracking;
           rows = data?.whereType<Map>().toList() ?? [];
+          _dailySummaries = {
+            for (final summary in (summaries ?? []).whereType<Map>())
+              summary['day'] as int: summary,
+          };
           _lastFulizaDebt = (accountBalances?['fulizaDebt'] as num?)?.toInt();
           _lastMpesaBalance =
               (accountBalances?['mpesaBalance'] as num?)?.toInt();
@@ -909,19 +919,20 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   }
 
   Future<void> _editCategory([String? old]) async {
-    final controller = TextEditingController(text: old ?? '');
+    var input = old ?? '';
     final name = await showDialog<String>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: Text(old == null ? 'Add spending type' : 'Edit spending type'),
-        content: TextField(
-          controller: controller,
+        content: TextFormField(
+          initialValue: input,
+          onChanged: (value) => input = value,
           autofocus: true,
           maxLength: 32,
           textCapitalization: TextCapitalization.sentences,
           decoration: const InputDecoration(
               labelText: 'Category name', border: OutlineInputBorder()),
-          onSubmitted: (value) {
+          onFieldSubmitted: (value) {
             if (value.trim().isNotEmpty)
               Navigator.pop(dialogContext, value.trim());
           },
@@ -932,14 +943,13 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
               child: const Text('Cancel')),
           FilledButton(
               onPressed: () {
-                final value = controller.text.trim();
+                final value = input.trim();
                 if (value.isNotEmpty) Navigator.pop(dialogContext, value);
               },
               child: const Text('Save')),
         ],
       ),
     );
-    controller.dispose();
     if (name == null || !mounted || name == old) return;
     await _categoryOperation(
         old == null ? 'Spending type added' : 'Spending type updated',
@@ -1044,36 +1054,67 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     }
   }
 
-  Widget _expenseCategorySettings() => Card(
-        elevation: 0,
-        child: Column(children: [
-          for (final category in _expenseCategories)
-            ListTile(
-              title: Text(category),
-              subtitle: category == _friendCategory
-                  ? const Text('Tracks money to be returned')
-                  : null,
-              trailing: PopupMenuButton<String>(
-                enabled: !_savingCategory,
-                onSelected: (action) {
-                  if (action == 'edit') _editCategory(category);
-                  if (action == 'delete') _deleteCategory(category);
-                },
-                itemBuilder: (_) => const [
-                  PopupMenuItem(value: 'edit', child: Text('Edit')),
-                  PopupMenuItem(value: 'delete', child: Text('Delete')),
-                ],
+  Future<void> _manageCategories() async {
+    final selection =
+        await showModalBottomSheet<({String action, String? category})>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) => SafeArea(
+        child: FractionallySizedBox(
+          heightFactor: .75,
+          child: Column(children: [
+            const ListTile(title: Text('Manage spending types')),
+            Expanded(
+                child: ListView.builder(
+              itemCount: _expenseCategories.length,
+              itemBuilder: (_, index) {
+                final category = _expenseCategories[index];
+                return ListTile(
+                  title: Text(category),
+                  subtitle: category == _friendCategory
+                      ? const Text('Tracks money to be returned')
+                      : null,
+                  trailing: PopupMenuButton<String>(
+                    onSelected: (action) => Navigator.pop(
+                        sheetContext, (action: action, category: category)),
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: 'edit', child: Text('Edit')),
+                      PopupMenuItem(value: 'delete', child: Text('Delete')),
+                    ],
+                  ),
+                );
+              },
+            )),
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: FilledButton.icon(
+                onPressed: () => Navigator.pop(
+                    sheetContext, (action: 'add', category: null)),
+                icon: const Icon(Icons.add),
+                label: const Text('Add spending type'),
               ),
             ),
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: FilledButton.tonalIcon(
-              onPressed: _savingCategory ? null : () => _editCategory(),
-              icon: const Icon(Icons.add),
-              label: const Text('Add spending type'),
-            ),
-          ),
-        ]),
+          ]),
+        ),
+      ),
+    );
+    if (!mounted || selection == null) return;
+    if (selection.action == 'delete') {
+      await _deleteCategory(selection.category!);
+    } else {
+      await _editCategory(selection.category);
+    }
+  }
+
+  Widget _expenseCategorySettings() => Card(
+        elevation: 0,
+        child: ListTile(
+          leading: const Icon(Icons.category_outlined),
+          title: const Text('Manage spending types'),
+          subtitle: Text('${_expenseCategories.length} categories'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: _savingCategory ? null : _manageCategories,
+        ),
       );
 
   String _limitInput(int cents) =>
@@ -1092,8 +1133,7 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   }
 
   Future<void> _editDailyLimit() async {
-    final controller = TextEditingController(
-        text: _dailyLimit == null ? '' : _limitInput(_dailyLimit!));
+    var input = _dailyLimit == null ? '' : _limitInput(_dailyLimit!);
     String? validation;
     final limit = await showDialog<int>(
       context: context,
@@ -1101,8 +1141,10 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
         return StatefulBuilder(
             builder: (context, update) => AlertDialog(
                   title: const Text('Daily spending limit'),
-                  content: TextField(
-                    controller: controller,
+                  content: TextFormField(
+                    initialValue:
+                        _dailyLimit == null ? '' : _limitInput(_dailyLimit!),
+                    onChanged: (value) => input = value,
                     autofocus: true,
                     keyboardType:
                         const TextInputType.numberWithOptions(decimal: true),
@@ -1119,7 +1161,7 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
                         child: const Text('Cancel')),
                     FilledButton(
                         onPressed: () {
-                          final value = _parseLimit(controller.text);
+                          final value = _parseLimit(input);
                           if (value == null) {
                             update(() => validation =
                                 'Enter an amount greater than zero.');
@@ -1132,7 +1174,6 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
                 ));
       },
     );
-    controller.dispose();
     if (limit != null && mounted) await _saveLimitValue(limit);
   }
 
@@ -1360,6 +1401,13 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       final normalized = DateTime(day.year, day.month, day.day);
       values[normalized] = _DailyTotals(normalized);
     }
+    for (final entry in values.entries) {
+      final summary = _dailySummaries[entry.key.millisecondsSinceEpoch];
+      if (summary != null) {
+        entry.value.received = summary['received'] as int? ?? 0;
+        entry.value.spent = summary['spent'] as int? ?? 0;
+      }
+    }
     final repayments = _friendBalances().repayments;
     for (final row in rows) {
       final date = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
@@ -1368,11 +1416,7 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       final totals = values[day];
       if (totals == null) continue;
       if (row['kind'] == 'Received') {
-        totals.received += (row['amount'] as int) -
-            (repayments[row['receiptId'] ?? row['code']] ?? 0);
-      }
-      if (row['kind'] == 'Payment' || row['kind'] == 'Fuliza') {
-        totals.spent += _rowSpending(row);
+        totals.received -= repayments[row['receiptId'] ?? row['code']] ?? 0;
       }
     }
     return values.values.toList();
