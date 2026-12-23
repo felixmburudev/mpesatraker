@@ -33,7 +33,6 @@ class ReceiptReceiver : BroadcastReceiver() {
 
     private fun process(context: Context, body: String, timestamp: Long) {
         val receipt = Receipts.parse(body, timestamp) ?: return
-        if (!ReceiptStore.isInSyncRange(context, receipt["date"] as Long)) return
         val saved = ReceiptStore.save(context, receipt)
         if (saved["deleted"] == true) return
         android.os.Handler(android.os.Looper.getMainLooper()).post { MainActivity.changed?.invoke() }

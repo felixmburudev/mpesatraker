@@ -188,10 +188,9 @@ class MainActivity : FlutterActivity() {
                         result.error("range_required", "Select a receipt date range first.", null)
                     } else {
                         val fullResync = call.method == "resyncSms"
-                        val range = ReceiptStore.syncRange(this)!!
                         worker.execute {
                             try {
-                                syncInboxMessages(range.first, range.second, fullResync)
+                                syncInboxMessages(fullResync)
                                 TrackerStatusNotification.update(this)
                                 val receipts = ReceiptStore.all(this)
                                 runOnUiThread { result.success(receipts) }
@@ -208,7 +207,7 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun syncInboxMessages(start: Long, end: Long, fullResync: Boolean) {
+    private fun syncInboxMessages(fullResync: Boolean) {
         if (!ReceiptStore.trackingEnabled(this)) return
         val inbox = Telephony.Sms.Inbox.CONTENT_URI
         val maxId = contentResolver.query(inbox, arrayOf("_id"), null, null, "_id DESC LIMIT 1")
@@ -216,9 +215,10 @@ class MainActivity : FlutterActivity() {
             ?: 0L
         val previousCursor = ReceiptStore.inboxCursor(this)
         val initialSync = previousCursor == null
-        val rescanAll = fullResync || initialSync
+        val historyBackfill = !ReceiptStore.historyBackfillComplete(this)
+        val rescanAll = fullResync || initialSync || historyBackfill
         if (fullResync && ReceiptStore.trackingEnabled(this)) {
-            ReceiptStore.prepareFullResync(this, start, end)
+            ReceiptStore.prepareFullResync(this)
         }
 
         if (maxId > 0L) {
@@ -249,8 +249,7 @@ class MainActivity : FlutterActivity() {
                         val receipt = Receipts.parse(
                             cursor.getString(1).orEmpty(), cursor.getLong(2),
                         ) ?: continue
-                        val transactionDate = receipt["date"] as Long
-                        if (transactionDate in start..end) ReceiptStore.save(this, receipt)
+                        ReceiptStore.save(this, receipt)
                     }
                 }
                 if (count < pageSize || lastId <= afterId) break
@@ -259,6 +258,7 @@ class MainActivity : FlutterActivity() {
         }
         if (ReceiptStore.trackingEnabled(this)) {
             ReceiptStore.saveInboxCursor(this, maxId)
+            ReceiptStore.setHistoryBackfillComplete(this)
         }
     }
 

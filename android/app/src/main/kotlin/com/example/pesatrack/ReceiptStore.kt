@@ -365,15 +365,23 @@ object ReceiptStore {
             .edit().putLong("lastInboxSmsId", id).apply()
     }
 
-    fun prepareFullResync(context: Context, start: Long, end: Long) {
+    fun historyBackfillComplete(context: Context): Boolean =
+        context.getSharedPreferences(settingsName, Context.MODE_PRIVATE)
+            .getBoolean("historyBackfillComplete", false)
+
+    fun setHistoryBackfillComplete(context: Context) {
+        context.getSharedPreferences(settingsName, Context.MODE_PRIVATE)
+            .edit().putBoolean("historyBackfillComplete", true).apply()
+    }
+
+    fun prepareFullResync(context: Context) {
         val store = preferences(context)
         val edit = store.edit()
         for ((key, value) in store.all) {
             if (value !is String) continue
             val receipt = decode(value) ?: continue
             if (isReceiptDeleted(store, receipt)) continue
-            val date = receipt["date"] as? Long ?: continue
-            if (date in start..end) edit.remove(key)
+            edit.remove(key)
         }
         edit.apply()
 
@@ -385,13 +393,11 @@ object ReceiptStore {
             .remove("lastShwariBalanceAt")
             .remove("lastPochiBalance")
             .remove("lastPochiBalanceAt")
+            .remove("lastFulizaDebt")
+            .remove("lastFulizaDebtAt")
             .remove("deletedMpesaBalanceAdjustment")
             .remove("deletedShwariBalanceAdjustment")
             .remove("deletedPochiBalanceAdjustment")
-        val debtAt = settings.getLong("lastFulizaDebtAt", Long.MIN_VALUE)
-        if (debtAt in start..end) {
-            settingsEdit.remove("lastFulizaDebt").remove("lastFulizaDebtAt")
-        }
         settingsEdit.apply()
     }
 
@@ -726,7 +732,6 @@ object ReceiptStore {
         val end = endExclusive - 1
         if (start != storedStart || end != storedEnd) {
             settings.edit().putLong("syncStart", start).putLong("syncEnd", end).apply()
-            if (trackingEnabled(context)) trimToRange(context, start, end)
         }
         return start to end
     }
@@ -765,36 +770,7 @@ object ReceiptStore {
             .putLong("syncEnd", end)
             .putBoolean("syncRangeAutoUpdate", autoUpdate)
             .apply()
-        if (trackingEnabled(context)) trimToRange(context, start, end)
         return true
-    }
-
-    fun isInSyncRange(context: Context, timestamp: Long): Boolean =
-        syncRange(context)?.let { timestamp in it.first..it.second } == true
-
-    fun trimToSavedRange(context: Context) {
-        if (trackingEnabled(context)) {
-            syncRange(context)?.let { trimToRange(context, it.first, it.second) }
-        }
-    }
-
-    private fun trimToRange(context: Context, start: Long, end: Long) {
-        val store = preferences(context)
-        // Preserve the last known account snapshots before pruning transactions
-        // outside the selected history range.
-        updateAccountBalanceSnapshots(context, all(context))
-        val edit = store.edit()
-        var changed = false
-        for ((key, value) in store.all) {
-            if (value !is String) continue
-            val receipt = decode(value) ?: continue
-            val timestamp = receipt["date"] as? Long ?: continue
-            if (timestamp !in start..end) {
-                edit.remove(key)
-                changed = true
-            }
-        }
-        if (changed) edit.apply()
     }
 
     private fun preferences(context: Context) =

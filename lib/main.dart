@@ -159,9 +159,9 @@ class _LaunchFlowState extends State<LaunchFlow> {
                   ),
                   const SizedBox(height: 14),
                   const Text(
-                    '• M-Pesa Tracker reads M-Pesa receipt SMS on this phone to build your expense records.\n\n'
-                    '• Only transactions dated inside the range you choose are saved. Changing the range removes saved transactions outside it.\n\n'
-                    '• SMS and financial records stay in local app storage. M-Pesa Tracker has no ads and does not upload or sell your records.\n\n'
+                    '• M-Pesa Tracker reads matching M-Pesa receipt SMS available on this phone, including older messages, to build your records and analytics.\n\n'
+                    '• The date range you choose controls the dashboard and selected-range views. It does not limit the message history used by analytics.\n\n'
+                    '• The app works offline. Messages and financial records stay on this phone. No SMS or other information is sent off the phone. M-Pesa Tracker has no ads.\n\n'
                     '• SMS access is required to sync. Notifications are optional. M-Pesa Tracker does not send or change payments.',
                   ),
                   const SizedBox(height: 12),
@@ -220,7 +220,7 @@ class _LaunchFlowState extends State<LaunchFlow> {
         start: DateTime(now.year, now.month),
         end: today,
       ),
-      helpText: 'Choose which M-Pesa receipts to sync',
+      helpText: 'Choose the dashboard date range',
     );
     if (!mounted) return;
     setState(() => _choosingRange = false);
@@ -277,12 +277,12 @@ class _LaunchFlowState extends State<LaunchFlow> {
                 children: [
                   const Icon(Icons.date_range_rounded, size: 48),
                   const SizedBox(height: 16),
-                  Text('Choose your first sync range',
+                  Text('Choose your dashboard date range',
                       style: Theme.of(context).textTheme.headlineSmall,
                       textAlign: TextAlign.center),
                   const SizedBox(height: 8),
                   const Text(
-                    'Only M-Pesa transactions dated inside this range will be imported. You can change it later.',
+                    'All matching M-Pesa messages will be saved on this phone for analytics. This date range sets the dashboard’s starting view and can be changed later.',
                     textAlign: TextAlign.center,
                   ),
                   const SizedBox(height: 18),
@@ -449,6 +449,8 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   String _transactionSort = 'Newest';
   String _transferFlow = 'Money in';
   String _feeSearch = '';
+  String _analyticsPeriod = 'Selected dates';
+  DateTimeRange? _customAnalyticsRange;
   int _transferPage = 0;
   int _feePage = 0;
   bool _savingLimit = false;
@@ -1398,11 +1400,11 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
         applicationVersion: '1.0.0',
         applicationIcon: const Icon(Icons.account_balance_wallet_rounded),
         applicationLegalese:
-            'M-Pesa receipt data is processed and saved on this phone. M-Pesa Tracker has no ads and does not upload your transaction records.',
+            'M-Pesa Tracker works offline. Matching M-Pesa SMS and financial records stay on this phone. No SMS or other information is sent off the phone. The app has no ads.',
         children: const [
           SizedBox(height: 12),
           Text(
-            'M-Pesa Tracker reads matching SMS receipts only within your selected date range. It does not send or change payments. Daily spending limits provide warnings and cannot prevent a payment.',
+            'M-Pesa Tracker can read all matching M-Pesa receipt messages available in your inbox, including older messages, to build analytics. Your selected date range controls dashboard views and does not restrict the local message history. The app does not send or change payments. Daily spending limits provide warnings and cannot prevent a payment.',
           ),
         ],
       );
@@ -1479,7 +1481,7 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       firstDate: DateTime(2010),
       lastDate: DateTime(now.year, now.month, now.day),
       initialDateRange: DateTimeRange(start: start, end: end),
-      helpText: 'Choose receipt dates',
+      helpText: 'Choose the dashboard date range',
     );
     if (selected != null) {
       final today = DateTime(now.year, now.month, now.day);
@@ -1539,12 +1541,131 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     );
   }
 
-  List<_PartySummary> _partyTotals(String kind) {
+  DateTime? _earliestMessageDate() {
+    int? timestamp;
+    for (final row in rows) {
+      final value = row['messageDate'] as int? ?? row['date'] as int?;
+      if (value != null && (timestamp == null || value < timestamp)) {
+        timestamp = value;
+      }
+    }
+    if (timestamp == null) return null;
+    final date = DateTime.fromMillisecondsSinceEpoch(timestamp);
+    return DateTime(date.year, date.month, date.day);
+  }
+
+  DateTimeRange _analyticsDateRange(DateTime now) {
+    final today = DateTime(now.year, now.month, now.day);
+    switch (_analyticsPeriod) {
+      case 'Last week':
+        return DateTimeRange(
+            start: today.subtract(const Duration(days: 6)), end: today);
+      case 'Last month':
+        return DateTimeRange(
+          start: DateTime(now.year, now.month - 1, 1),
+          end: DateTime(now.year, now.month, 0),
+        );
+      case 'Last year':
+        return DateTimeRange(
+          start: DateTime(now.year - 1),
+          end: DateTime(now.year - 1, 12, 31),
+        );
+      case 'This year':
+        return DateTimeRange(start: DateTime(now.year), end: today);
+      case 'All history':
+        return DateTimeRange(
+          start: _earliestMessageDate() ?? today,
+          end: today,
+        );
+      case 'Custom':
+        return _customAnalyticsRange ??
+            DateTimeRange(
+              start: rangeStart ?? DateTime(now.year, now.month),
+              end: rangeEnd ?? today,
+            );
+      default:
+        return DateTimeRange(
+          start: rangeStart ?? DateTime(now.year, now.month),
+          end: rangeEnd ?? today,
+        );
+    }
+  }
+
+  bool _inDateRange(DateTime date, DateTimeRange filter) {
+    final day = DateTime(date.year, date.month, date.day);
+    return !day.isBefore(filter.start) && !day.isAfter(filter.end);
+  }
+
+  Future<void> _pickAnalyticsRange(DateTime now) async {
+    final current = _analyticsDateRange(now);
+    final selected = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(2010),
+      lastDate: DateTime(now.year, now.month, now.day),
+      initialDateRange: current,
+      helpText: 'Choose analytics dates',
+    );
+    if (selected == null || !mounted) return;
+    setState(() {
+      _analyticsPeriod = 'Custom';
+      _customAnalyticsRange = DateTimeRange(
+        start: DateTime(
+            selected.start.year, selected.start.month, selected.start.day),
+        end: DateTime(selected.end.year, selected.end.month, selected.end.day),
+      );
+      _feePage = 0;
+    });
+  }
+
+  Widget _analyticsDateFilters(DateTime now) {
+    const filters = [
+      'Selected dates',
+      'Last week',
+      'Last month',
+      'Last year',
+      'This year',
+      'All history',
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('Analytics period', style: Theme.of(context).textTheme.titleSmall),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 2,
+          children: [
+            for (final filter in filters)
+              ChoiceChip(
+                label: Text(filter),
+                selected: _analyticsPeriod == filter,
+                onSelected: (_) => setState(() {
+                  _analyticsPeriod = filter;
+                  _feePage = 0;
+                }),
+              ),
+            ActionChip(
+              avatar: const Icon(Icons.calendar_month_outlined, size: 18),
+              label: const Text('Custom'),
+              onPressed: () => _pickAnalyticsRange(now),
+            ),
+          ],
+        ),
+        Text(
+          '${_rangeLabel(context, _analyticsDateRange(now).start, _analyticsDateRange(now).end)}',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ],
+    );
+  }
+
+  List<_PartySummary> _partyTotals(String kind, {DateTimeRange? dateRange}) {
     final totals = <String, _PartySummary>{};
     for (final row in rows) {
       if (row['kind'] != kind) continue;
       final date = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
-      if (!_inRange(date) || date.isAfter(DateTime.now())) continue;
+      if (dateRange != null ? !_inDateRange(date, dateRange) : !_inRange(date))
+        continue;
       final party = (row['party'] as String?)?.trim();
       final name = party == null || party.isEmpty ? 'Unknown' : party;
       final summary =
@@ -2829,7 +2950,9 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
 
   Widget _insights(DateTime now) {
     final query = _feeSearch.trim().toLowerCase();
-    final allSummaries = _partyTotals('Payment')
+    final analyticsRange = _analyticsDateRange(now);
+    final earliestMessage = _earliestMessageDate();
+    final allSummaries = _partyTotals('Payment', dateRange: analyticsRange)
         .where((summary) => summary.fees > 0)
         .toList()
       ..sort((a, b) => b.fees.compareTo(a.fees));
@@ -2840,7 +2963,7 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     final feeRows = rows.where((row) {
       final date = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
       return row['kind'] == 'Payment' &&
-          _inRange(date) &&
+          _inDateRange(date, analyticsRange) &&
           !date.isAfter(DateTime.now()) &&
           _transactionFee(row) > 0;
     }).toList();
@@ -2851,7 +2974,7 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       final isFulizaPayment = row['kind'] == 'Fuliza' ||
           row['kind'] == 'Payment' && row['paidByFuliza'] == true;
       return isFulizaPayment &&
-          _inRange(date) &&
+          _inDateRange(date, analyticsRange) &&
           !date.isAfter(DateTime.now()) &&
           _fulizaInterest(row) > 0;
     });
@@ -2913,7 +3036,19 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       children: [
         Text('Analytics', style: Theme.of(context).textTheme.headlineSmall),
         const SizedBox(height: 10),
-        _periodControls(now),
+        _analyticsDateFilters(now),
+        Card(
+          elevation: 0,
+          child: ListTile(
+            leading: const Icon(Icons.history_rounded),
+            title: const Text('Earliest M-Pesa message'),
+            subtitle: Text(earliestMessage == null
+                ? 'No matching messages found'
+                : MaterialLocalizations.of(context)
+                    .formatMediumDate(earliestMessage)),
+            trailing: Text('${rows.length} records'),
+          ),
+        ),
         const SizedBox(height: 12),
         Card(
           elevation: 0,
@@ -3158,9 +3293,9 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
         ListTile(
           contentPadding: EdgeInsets.zero,
           leading: const Icon(Icons.manage_search_rounded),
-          title: const Text('Resync messages and rebuild balances'),
+          title: const Text('Resync all messages and rebuild balances'),
           subtitle: Text(trackingEnabled
-              ? 'Rescan every M-Pesa SMS in the selected date range and recalculate the M-Pesa, M-Shwari, Pochi, and Fuliza balances.'
+              ? 'Rescan all available M-Pesa SMS, including older messages, then recalculate every wallet balance.'
               : 'Turn M-Pesa message tracking back on before rebuilding balances.'),
           trailing: busy
               ? const SizedBox(
@@ -3180,8 +3315,9 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
         ListTile(
           contentPadding: EdgeInsets.zero,
           leading: const Icon(Icons.date_range),
-          title: const Text('Sync date range'),
-          subtitle: Text(_rangeLabel(context, rangeStart!, rangeEnd!)),
+          title: const Text('Dashboard date range'),
+          subtitle: Text(
+              '${_rangeLabel(context, rangeStart!, rangeEnd!)} · message history stays available for analytics'),
           trailing: const Icon(Icons.chevron_right),
           onTap: _pickRange,
         ),
