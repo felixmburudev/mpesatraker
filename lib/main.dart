@@ -457,6 +457,12 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   String _friendCategory = 'Friends to repay';
   bool _savingCategory = false;
   Map<String, String> _partyExpenseCategories = {};
+  bool _categoryPromptsEnabled = true;
+  bool _categoryPromptSettingsReady = false;
+  bool _categoryPromptRunning = false;
+  bool _checkPromptsOnNextRefresh = true;
+  int _categoryPromptCutoff = 0;
+  final Set<String> _categoryPromptsDismissedThisLaunch = {};
   final TextEditingController _transactionSearchController =
       TextEditingController();
   final TextEditingController _feeSearchController = TextEditingController();
@@ -484,11 +490,30 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       }
     });
     _loadDailyLimit();
-    _loadExpenseCategories();
     _loadBalanceVisibility();
     _loadTrackingState();
-    refresh(syncInbox: true);
+    _prepareDashboard();
     _scheduleMidnightRefresh();
+  }
+
+  Future<void> _prepareDashboard() async {
+    await _loadExpenseCategories();
+    try {
+      final promptSettings = await platform
+          .invokeMapMethod<String, dynamic>('categoryPromptSettings');
+      if (!mounted) return;
+      setState(() {
+        _categoryPromptsEnabled = promptSettings?['enabled'] as bool? ?? true;
+        _categoryPromptCutoff =
+            (promptSettings?['cutoff'] as num?)?.toInt() ?? 0;
+        _categoryPromptSettingsReady = true;
+      });
+    } on PlatformException {
+      _categoryPromptsEnabled = false;
+      _categoryPromptCutoff = DateTime.now().millisecondsSinceEpoch;
+      _categoryPromptSettingsReady = true;
+    }
+    if (mounted) await refresh(syncInbox: true);
   }
 
   Future<void> _loadBalanceVisibility() async {
@@ -546,6 +571,7 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      _checkPromptsOnNextRefresh = true;
       _loadExpenseCategories();
       _refreshRangeAndSync();
     }
@@ -629,11 +655,21 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           : await platform.invokeListMethod<dynamic>('savedReceipts');
       final accountBalances =
           await platform.invokeMapMethod<String, dynamic>('accountBalances');
-      final summaries =
-          await platform.invokeListMethod<dynamic>('dailySummaries', {
-        'start': (rangeStart ?? DateTime.now()).millisecondsSinceEpoch,
-        'end': (rangeEnd ?? DateTime.now()).millisecondsSinceEpoch,
-      });
+      final today = DateTime.now();
+      final todayStart = DateTime(today.year, today.month, today.day);
+      final recentStart = todayStart.subtract(const Duration(days: 29));
+      final selectedStart = rangeStart ?? todayStart;
+      final selectedEnd = rangeEnd ?? todayStart;
+      final summaryRanges = await Future.wait([
+        platform.invokeListMethod<dynamic>('dailySummaries', {
+          'start': selectedStart.millisecondsSinceEpoch,
+          'end': selectedEnd.millisecondsSinceEpoch,
+        }),
+        platform.invokeListMethod<dynamic>('dailySummaries', {
+          'start': recentStart.millisecondsSinceEpoch,
+          'end': todayStart.millisecondsSinceEpoch,
+        }),
+      ]);
       if (mounted) {
         setState(() {
           connected = allowed;
@@ -641,7 +677,9 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           trackingEnabled = tracking;
           rows = data?.whereType<Map>().toList() ?? [];
           _dailySummaries = {
-            for (final summary in (summaries ?? []).whereType<Map>())
+            for (final summary in summaryRanges
+                .expand((summaries) => summaries ?? const <dynamic>[])
+                .whereType<Map>())
               summary['day'] as int: summary,
           };
           _lastFulizaDebt = (accountBalances?['fulizaDebt'] as num?)?.toInt();
@@ -668,6 +706,7 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     } finally {
       if (mounted) {
         setState(() => busy = false);
+        unawaited(_maybePromptUncategorizedPayments());
         if (queued) {
           final nextRequest = queuedRequest;
           final nextSync = queuedSync;
@@ -850,16 +889,19 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     return _expenseCategories.contains(category) ? category : null;
   }
 
-  Future<void> _setPartyExpenseCategory(
+  Future<bool> _setPartyExpenseCategory(
     String party,
-    String? category,
-  ) async {
+    String? category, {
+    bool showFeedback = true,
+  }) async {
     try {
-      await platform.invokeMethod<bool>('setPartyExpenseCategory', {
+      final saved =
+          await platform.invokeMethod<bool>('setPartyExpenseCategory', {
         'party': party,
         'category': category ?? '',
       });
-      if (!mounted) return;
+      if (saved != true) return false;
+      if (!mounted) return false;
       setState(() {
         final key = _partyCategoryKey(party);
         if (category == null) {
@@ -868,16 +910,141 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           _partyExpenseCategories[key] = category;
         }
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Spending type saved')),
-      );
+      if (showFeedback) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Spending type saved')),
+        );
+      }
+      return true;
     } on PlatformException catch (e) {
-      if (mounted) {
+      if (mounted && showFeedback) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(e.message ?? 'Could not save expense type.')),
         );
       }
+      return false;
     }
+  }
+
+  List<Map> _uncategorizedPromptCandidates() {
+    if (!_categoryPromptsEnabled || !_categoryPromptSettingsReady) return [];
+    final candidates = rows.where((row) {
+      if (row['kind'] != 'Payment' || _expenseCategory(row) != null) {
+        return false;
+      }
+      final party = (row['party'] as String?)?.trim();
+      if (party == null || party.isEmpty) return false;
+      final receivedAt = row['messageDate'] as int? ?? row['date'] as int? ?? 0;
+      final receiptId = row['receiptId']?.toString() ?? row['code'].toString();
+      return receivedAt > _categoryPromptCutoff &&
+          !_categoryPromptsDismissedThisLaunch.contains(receiptId);
+    }).toList()
+      ..sort((a, b) => (a['messageDate'] as int? ?? a['date'] as int? ?? 0)
+          .compareTo(b['messageDate'] as int? ?? b['date'] as int? ?? 0));
+    return candidates;
+  }
+
+  Future<void> _maybePromptUncategorizedPayments() async {
+    if (!mounted ||
+        busy ||
+        _categoryPromptRunning ||
+        !_categoryPromptSettingsReady ||
+        !_categoryPromptsEnabled ||
+        !_checkPromptsOnNextRefresh) {
+      return;
+    }
+    _checkPromptsOnNextRefresh = false;
+    _categoryPromptRunning = true;
+    try {
+      while (mounted && _categoryPromptsEnabled) {
+        final candidates = _uncategorizedPromptCandidates();
+        if (candidates.isEmpty) break;
+        final row = candidates.first;
+        final receiptId =
+            row['receiptId']?.toString() ?? row['code'].toString();
+        final party = (row['party'] as String).trim();
+        final selection = await _promptExpenseCategory(party);
+        if (!mounted) break;
+        if (selection?.action == 'never') {
+          await platform.invokeMethod<bool>('setCategoryPromptsEnabled', {
+            'enabled': false,
+          });
+          setState(() => _categoryPromptsEnabled = false);
+          break;
+        }
+        if (selection?.action == 'save' && selection?.category != null) {
+          final saved = await _setPartyExpenseCategory(
+            party,
+            selection!.category,
+            showFeedback: false,
+          );
+          if (!saved) _categoryPromptsDismissedThisLaunch.add(receiptId);
+        } else {
+          _categoryPromptsDismissedThisLaunch.add(receiptId);
+        }
+      }
+    } on PlatformException {
+      // Keep uncategorized receipts available for a later app launch.
+    } finally {
+      _categoryPromptRunning = false;
+    }
+  }
+
+  Future<({String action, String? category})?> _promptExpenseCategory(
+    String party,
+  ) {
+    String? selectedCategory;
+    return showDialog<({String action, String? category})>(
+      context: context,
+      barrierDismissible: true,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: const Text('Choose a spending type'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('What was your payment to $party for?'),
+              const SizedBox(height: 16),
+              DropdownButtonFormField<String>(
+                initialValue: selectedCategory,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: 'Spending type',
+                  border: OutlineInputBorder(),
+                ),
+                items: _expenseCategories
+                    .map((category) => DropdownMenuItem(
+                          value: category,
+                          child: Text(category,
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ))
+                    .toList(),
+                onChanged: (value) => update(() => selectedCategory = value),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Dismiss'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(
+                  dialogContext, (action: 'never', category: null)),
+              child: const Text("Don't ask again"),
+            ),
+            FilledButton(
+              onPressed: selectedCategory == null
+                  ? null
+                  : () => Navigator.pop(dialogContext,
+                      (action: 'save', category: selectedCategory)),
+              child: const Text('Save type'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _categoryOperation(
@@ -1393,7 +1560,11 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     return summaries;
   }
 
-  List<_DailyTotals> _dailyTotals(DateTime start, DateTime end) {
+  List<_DailyTotals> _dailyTotals(
+    DateTime start,
+    DateTime end, {
+    bool respectSelectedRange = true,
+  }) {
     final values = <DateTime, _DailyTotals>{};
     for (var day = start;
         !day.isAfter(end);
@@ -1411,7 +1582,10 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     final repayments = _friendBalances().repayments;
     for (final row in rows) {
       final date = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
-      if (!_inRange(date) || date.isAfter(DateTime.now())) continue;
+      if ((respectSelectedRange && !_inRange(date)) ||
+          date.isAfter(DateTime.now())) {
+        continue;
+      }
       final day = DateTime(date.year, date.month, date.day);
       final totals = values[day];
       if (totals == null) continue;
@@ -1702,56 +1876,65 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   }
 
   Widget _dailyFlowCard({
-    required String title,
+    required DateTime day,
+    required DateTime today,
     required int received,
     required int spent,
-  }) =>
-      Expanded(
-        child: Card(
-          elevation: 0,
-          child: Padding(
-            padding: const EdgeInsets.all(14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: Theme.of(context).textTheme.titleMedium),
-                const SizedBox(height: 10),
-                Row(children: [
-                  const Icon(Icons.south_west_rounded,
-                      size: 16, color: Color(0xFF147D5A)),
-                  const SizedBox(width: 6),
-                  const Expanded(child: Text('Received')),
-                  Flexible(
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Text(money(received),
-                          style: const TextStyle(
-                              color: Color(0xFF147D5A),
-                              fontWeight: FontWeight.w800)),
-                    ),
+  }) {
+    final yesterday = today.subtract(const Duration(days: 1));
+    final title = day == today
+        ? 'Today'
+        : day == yesterday
+            ? 'Yesterday'
+            : MaterialLocalizations.of(context).formatShortDate(day);
+    return SizedBox(
+      width: 220,
+      child: Card(
+        elevation: 0,
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(title, style: Theme.of(context).textTheme.titleMedium),
+              const SizedBox(height: 10),
+              Row(children: [
+                const Icon(Icons.south_west_rounded,
+                    size: 16, color: Color(0xFF147D5A)),
+                const SizedBox(width: 6),
+                const Expanded(child: Text('Received')),
+                Flexible(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(money(received),
+                        style: const TextStyle(
+                            color: Color(0xFF147D5A),
+                            fontWeight: FontWeight.w800)),
                   ),
-                ]),
-                const SizedBox(height: 8),
-                Row(children: [
-                  const Icon(Icons.north_east_rounded,
-                      size: 16, color: Color(0xFF8F2638)),
-                  const SizedBox(width: 6),
-                  const Expanded(child: Text('Spent')),
-                  Flexible(
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Text(money(spent),
-                          style: const TextStyle(
-                              color: Color(0xFF8F2638),
-                              fontWeight: FontWeight.w800)),
-                    ),
+                ),
+              ]),
+              const SizedBox(height: 8),
+              Row(children: [
+                const Icon(Icons.north_east_rounded,
+                    size: 16, color: Color(0xFF8F2638)),
+                const SizedBox(width: 6),
+                const Expanded(child: Text('Spent')),
+                Flexible(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(money(spent),
+                        style: const TextStyle(
+                            color: Color(0xFF8F2638),
+                            fontWeight: FontWeight.w800)),
                   ),
-                ]),
-              ],
-            ),
+                ),
+              ]),
+            ],
           ),
         ),
-      );
+      ),
+    );
+  }
 
   Widget _dailyLimitCard(int spent) {
     final limit = _dailyLimit;
@@ -1940,7 +2123,6 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
   Widget _dashboard(BuildContext context, DateTime now) {
     final friends = _friendBalances();
     final today = DateTime(now.year, now.month, now.day);
-    final yesterday = today.subtract(const Duration(days: 1));
     final repayments = _debtLedger().repayments;
     final start = rangeStart ?? DateTime(now.year, now.month);
     final end = rangeEnd ?? today;
@@ -1952,8 +2134,7 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
     int? pochiWalletTimestamp = _lastPochiBalanceAt;
     final debt = _lastFulizaDebt ?? _debtLedger().outstanding;
     var rangeIncome = 0, rangeSpent = 0;
-    var todayReceived = 0, yesterdayReceived = 0;
-    var todaySpent = 0, yesterdaySpent = 0;
+    var todaySpent = 0;
     var incomeCount = 0, outgoingCount = 0;
     for (final row in rows) {
       final date = DateTime.fromMillisecondsSinceEpoch(row['date'] as int);
@@ -1977,12 +2158,6 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
             (friends.repayments[row['receiptId'] ?? row['code']] ?? 0);
         incomeCount++;
       }
-      if (row['kind'] == 'Received') {
-        final income = (row['amount'] as int) -
-            (friends.repayments[row['receiptId'] ?? row['code']] ?? 0);
-        if (day == today) todayReceived += income;
-        if (day == yesterday) yesterdayReceived += income;
-      }
       if (row['kind'] == 'Payment' || row['kind'] == 'Fuliza') {
         final total = _rowSpending(row);
         if (inSelectedRange) {
@@ -1990,7 +2165,6 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
           outgoingCount++;
         }
         if (day == today) todaySpent += total;
-        if (day == yesterday) yesterdaySpent += total;
       }
     }
     // Some reversal receipts omit the updated wallet balance. In that case,
@@ -2059,6 +2233,11 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
       }
     }
     final daily = _dailyTotals(start, end);
+    final recentDaily = _dailyTotals(
+      today.subtract(const Duration(days: 29)),
+      today,
+      respectSelectedRange: false,
+    );
     final maroon = const Color(0xFF8F2638);
     final green = const Color(0xFF147D5A);
     return ListView(
@@ -2089,14 +2268,23 @@ class _DashboardState extends State<DashboardPage> with WidgetsBindingObserver {
             pochiWallet,
             debt,
           ),
-          Row(children: [
-            _dailyFlowCard(
-                title: 'Today', received: todayReceived, spent: todaySpent),
-            _dailyFlowCard(
-                title: 'Yesterday',
-                received: yesterdayReceived,
-                spent: yesterdaySpent),
-          ]),
+          SizedBox(
+            height: 126,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: recentDaily.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 2),
+              itemBuilder: (context, index) {
+                final item = recentDaily[recentDaily.length - index - 1];
+                return _dailyFlowCard(
+                  day: item.date,
+                  today: today,
+                  received: item.received,
+                  spent: item.spent,
+                );
+              },
+            ),
+          ),
           Row(children: [
             _summaryCard(
                 title: 'Received',

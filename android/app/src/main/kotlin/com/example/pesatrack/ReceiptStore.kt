@@ -546,6 +546,22 @@ object ReceiptStore {
         edit.remove("dailyLimitAlertDate").apply()
     }
 
+    fun categoryPromptSettings(context: Context): Map<String, Any> {
+        val settings = context.getSharedPreferences(settingsName, Context.MODE_PRIVATE)
+        if (!settings.contains("categoryPromptCutoff")) {
+            settings.edit().putLong("categoryPromptCutoff", System.currentTimeMillis()).apply()
+        }
+        return mapOf(
+            "enabled" to settings.getBoolean("categoryPromptsEnabled", true),
+            "cutoff" to settings.getLong("categoryPromptCutoff", Long.MAX_VALUE),
+        )
+    }
+
+    fun setCategoryPromptsEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(settingsName, Context.MODE_PRIVATE)
+            .edit().putBoolean("categoryPromptsEnabled", enabled).apply()
+    }
+
     fun expenseCategoryData(context: Context): Map<String, Any> = mapOf(
         "categories" to expenseCategories(context),
         "assignments" to partyExpenseCategories(context),

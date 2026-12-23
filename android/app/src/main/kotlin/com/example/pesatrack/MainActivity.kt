@@ -49,6 +49,12 @@ class MainActivity : FlutterActivity() {
                 }
                 "dailyLimit" -> result.success(ReceiptStore.dailyLimit(this))
                 "accountBalances" -> result.success(ReceiptStore.accountBalances(this))
+                "categoryPromptSettings" -> result.success(ReceiptStore.categoryPromptSettings(this))
+                "setCategoryPromptsEnabled" -> {
+                    val enabled = call.argument<Boolean>("enabled") == true
+                    ReceiptStore.setCategoryPromptsEnabled(this, enabled)
+                    result.success(enabled)
+                }
                 "dailySummaries" -> {
                     val start = call.argument<Number>("start")?.toLong()
                     val end = call.argument<Number>("end")?.toLong()
